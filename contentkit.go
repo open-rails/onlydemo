@@ -13,12 +13,9 @@ import (
 	ckopenrails "github.com/open-rails/contentkit/adapters/openrails"
 	"github.com/open-rails/contentkit/media"
 	"github.com/open-rails/contentkit/media/avatar"
+	uiauthkit "github.com/open-rails/user-intelligence/adapters/authkit"
 	"gopkg.in/yaml.v3"
 )
-
-// tenant is the app's ContentKit tenant: the media namespace and the prefix
-// of every access key.
-const tenant = "onlydemo"
 
 // contentkitPrefix is where ContentKit's API is mounted: /contentkit/v1/...
 const contentkitPrefix = "/contentkit"
@@ -28,6 +25,9 @@ func mediaWorkerSchema(cfg Config) string { return contentSchema(cfg) + "_media_
 
 // contentRiverSchema is ContentKit's own River, apart from the host fleet's.
 func contentRiverSchema(cfg Config) string { return contentSchema(cfg) + "_river" }
+
+// contentAccountsSchema holds shared account avatars and erasure records.
+func contentAccountsSchema(cfg Config) string { return contentSchema(cfg) + "_accounts" }
 
 const (
 	kindPost    = "post"
@@ -51,7 +51,7 @@ var (
 	videoTypes = []string{"video/mp4", "video/webm", "video/quicktime", "video/x-matroska"}
 )
 
-// contentKitConfig is contentkit.yaml plus the schemas and media.
+// contentKitConfig is contentkit.yaml plus the scope, schemas and media.
 func contentKitConfig(cfg Config) (contentkit.Config, error) {
 	var ck contentkit.Config
 	dec := yaml.NewDecoder(bytes.NewReader(contentModel))
@@ -59,6 +59,8 @@ func contentKitConfig(cfg Config) (contentkit.Config, error) {
 	if err := dec.Decode(&ck); err != nil {
 		return ck, fmt.Errorf("contentkit.yaml: %w", err)
 	}
+	scope := cfg.ContentScope
+	ck.Scope = &scope
 	ck.Database = contentkit.DatabaseConfig{Schema: contentSchema(cfg), RiverSchema: contentRiverSchema(cfg)}
 	mc := cfg.Media
 	kinds, err := mediaKinds(ck)
@@ -66,13 +68,16 @@ func contentKitConfig(cfg Config) (contentkit.Config, error) {
 		return ck, err
 	}
 	ck.Media = &contentkit.MediaConfig{
-		Config:       media.Config{BaseURL: mc.URL, Kinds: kinds},
-		WorkerSchema: mediaWorkerSchema(cfg), ProcessOnUpload: true,
-		Delivery: contentkit.DeliveryConfig{Mode: string(mc.Delivery), CookieDomain: mc.CookieDomain, SigningKey: mc.TokenKey, PreviousKey: mc.TokenKeyPrevious},
+		Config:          media.Config{BaseURL: mc.URL, Kinds: kinds},
+		WorkerSchema:    mediaWorkerSchema(cfg),
+		ProcessOnUpload: true,
+		Delivery:        contentkit.DeliveryConfig{Mode: string(mc.Delivery), CookieDomain: mc.CookieDomain, SigningKey: mc.TokenKey, PreviousKey: mc.TokenKeyPrevious},
 	}
 	user := avatar.User()
-	user.Namespace = ""
-	ck.Avatars = &contentkit.AvatarsConfig{Kind: &user}
+	ck.Accounts = &contentkit.AccountsConfig{
+		Schema:  contentAccountsSchema(cfg),
+		Avatars: &contentkit.AvatarsConfig{Kind: &user},
+	}
 	return ck, nil
 }
 
@@ -89,7 +94,8 @@ func mediaKinds(ck contentkit.Config) ([]media.Kind, error) {
 		}
 	}
 	return []media.Kind{
-		{Name: kindPost, KeepOriginals: true,
+		{
+			Name: kindPost, KeepOriginals: true,
 			Uploads: []media.Upload{
 				{Path: postImages, Types: imageTypes, MaxBytes: maxImageBytes, Max: maxPostImages},
 				{Path: postVideos, Types: videoTypes, MaxBytes: maxVideoBytes, Max: maxPostVideos},
@@ -98,9 +104,7 @@ func mediaKinds(ck contentkit.Config) ([]media.Kind, error) {
 				{Name: "large", From: postImages, To: "large/{name}.webp", Image: &media.Image{Width: 1600, Height: 1600, Quality: 85}},
 				{Name: "hls", From: postVideos, To: "hls/{name}/", HLS: &media.HLS{}},
 			},
-			// A post's first image, blurred: public wherever the post is.
-			Public: []media.Public{{Name: "preview", From: postImages, To: "preview-{n}.webp", First: 1,
-				Image: media.Image{Width: 960, Height: 960, Quality: 70, Blur: 24}}}},
+		},
 		channel,
 	}, nil
 }
@@ -116,7 +120,7 @@ func mediaRegistry(cfg Config) ([]byte, error) {
 }
 
 // newContentKit runs ContentKit in this process; New migrates its schemas.
-func newContentKit(ctx context.Context, cfg Config, pool *pgxpool.Pool, auth *appAuth, billing *billingService) (*contentkit.Engine, error) {
+func newContentKit(ctx context.Context, cfg Config, pool *pgxpool.Pool, auth *appAuth, billing *billingService, crm *uiauthkit.CRM) (*contentkit.Engine, error) {
 	ck, err := contentKitConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -125,10 +129,22 @@ func newContentKit(ctx context.Context, cfg Config, pool *pgxpool.Pool, auth *ap
 	if err != nil {
 		return nil, err
 	}
-	notifications, err := auth.client.Notifications("contentkit")
+	policy, scopes, err := ckauthkit.NewAppAuthorization(ctx, auth.client, cfg.ContentScope)
 	if err != nil {
 		return nil, err
 	}
-	return contentkit.New(ctx, ck, contentkit.Deps{Postgres: pool, Auth: auth.client.Authenticator(), Users: auth.client.UserInfo(),
-		Scopes: ckauthkit.Scopes(auth.client), Billing: ckopenrails.Billing(billing.client), Store: store, Notifications: notifications})
+	notifications, err := crm.Publisher("contentkit")
+	if err != nil {
+		return nil, err
+	}
+	return contentkit.New(ctx, ck, contentkit.Deps{
+		Postgres:      pool,
+		Auth:          auth.client.Authenticator(),
+		Authorization: policy,
+		Users:         auth.client.UserInfo(),
+		Scopes:        scopes,
+		Billing:       ckopenrails.Billing(billing.client.Entitlements()),
+		Store:         store,
+		Notifications: notifications,
+	})
 }

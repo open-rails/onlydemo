@@ -8,9 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/gofiber/fiber/v3"
-	authkitfiber "github.com/open-rails/authkit/adapters/fiber"
-	openrailsfiber "github.com/open-rails/openrails/adapters/fiber"
+	"github.com/gin-gonic/gin"
 )
 
 type routeInfo struct {
@@ -34,36 +32,35 @@ var homepageHTML string
 
 var homepageTemplate = template.Must(template.New("homepage").Parse(homepageHTML))
 
-func homepage(app *fiber.App) fiber.Handler {
-	return func(c fiber.Ctx) error {
+func homepage(r *gin.Engine) gin.HandlerFunc {
+	return func(c *gin.Context) {
 		var appRoutes []routeInfo
 		var mountedAuthRoutes []routeInfo
 		var mountedBillingRoutes []routeInfo
-		// Application and library endpoints come from Fiber's live route table.
-		for _, route := range app.GetRoutes(true) {
+		// Application and library endpoints come from Gin's live route table.
+		for _, route := range r.Routes() {
 			info := routeInfo{Method: route.Method, Path: route.Path}
-			if strings.HasPrefix(route.Name, authkitfiber.RouteNamePrefix) {
+			switch {
+			case strings.HasPrefix(route.Path, "/auth/"), strings.HasPrefix(route.Path, "/.well-known/"), strings.HasPrefix(route.Path, "/oidc/"):
 				mountedAuthRoutes = append(mountedAuthRoutes, info)
-				continue
-			}
-			if strings.HasPrefix(route.Name, openrailsfiber.RouteNamePrefix) {
+			case strings.HasPrefix(route.Path, "/billing/"):
 				mountedBillingRoutes = append(mountedBillingRoutes, info)
-				continue
+			default:
+				appRoutes = append(appRoutes, info)
 			}
-			appRoutes = append(appRoutes, info)
 		}
 		sections := []routeSection{
-			{ID: "application", Name: "Application routes", Description: "Routes registered by this demo, including the homepage, channel and post API.", Routes: sortedRoutes(appRoutes)},
+			{ID: "application", Name: "Application routes", Description: "Routes registered by this demo, including the homepage, channel, post, and inbox API.", Routes: sortedRoutes(appRoutes)},
 			{ID: "openrails", Name: "OpenRails routes", Description: "Routes enabled by the billing runtime configuration, including verified provider callbacks.", Routes: sortedRoutes(mountedBillingRoutes)},
 			{ID: "auth", Name: "Authentication routes", Description: "Sign-in, registration and account routes enabled by the current configuration. Disabled features are omitted.", Routes: sortedRoutes(mountedAuthRoutes)},
 		}
 		var body bytes.Buffer
 		if err := homepageTemplate.Execute(&body, sections); err != nil {
-			return err
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
 		}
-		c.Set(fiber.HeaderCacheControl, "no-store")
-		c.Set(fiber.HeaderContentType, "text/html; charset=utf-8")
-		return c.Send(body.Bytes())
+		c.Header("Cache-Control", "no-store")
+		c.Data(http.StatusOK, "text/html; charset=utf-8", body.Bytes())
 	}
 }
 

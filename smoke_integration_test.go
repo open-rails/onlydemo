@@ -11,7 +11,7 @@ import (
 func TestSmoke(t *testing.T) {
 	h := newHarness(t, harnessOptions{})
 	var out strings.Builder
-	if err := smoke(h.ctx, h.base, &out); err != nil {
+	if err := smokeWith(h.ctx, h.base, h.srv.auth, h.cfg.ContentScope.AppID.String(), &out); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	t.Log(out.String())

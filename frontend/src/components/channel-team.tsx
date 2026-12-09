@@ -57,21 +57,27 @@ interface Invite {
   revoked_at?: string;
 }
 export function ChannelTeam({ channel }: { channel: { id: string; can_manage: boolean } }) {
-  // The channel's AuthKit group has the channel's id.
-  const root = `/auth/v1/groups/${encodeURIComponent(channel.id)}`;
+  // ContentKit provisions each channel's AuthKit group under an app-isolated UUID.
+  const group = useQuery({
+    queryKey: ["channel-group", channel.id],
+    queryFn: () => request<{ group_id: string }>(`/api/v1/channels/${encodeURIComponent(channel.id)}/group`, {}, false),
+  });
+  const groupId = group.data?.group_id ?? "";
+  const root = groupId ? `/auth/v1/groups/${encodeURIComponent(groupId)}` : "";
   const client = useQueryClient();
   const [error, setError] = useState("");
   const [remove, setRemove] = useState<Member | null>(null);
   const [invitation, setInvitation] = useState("");
   const [copied, setCopied] = useState(false);
   const members = useQuery({
-    queryKey: ["team", channel.id],
+    queryKey: ["team", channel.id, groupId],
     queryFn: () => request<Page<Member>>(`${root}/members?expand=user`),
+    enabled: !!root,
   });
   const invites = useQuery({
-    queryKey: ["invites", channel.id],
+    queryKey: ["invites", channel.id, groupId],
     queryFn: () => request<Page<Invite>>(`${root}/invitations`),
-    enabled: channel.can_manage,
+    enabled: channel.can_manage && !!root,
   });
   const mutate = useMutation({
     mutationFn: ({

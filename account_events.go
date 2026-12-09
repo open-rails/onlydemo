@@ -40,7 +40,7 @@ func (w *accountEventWorker) Work(ctx context.Context, _ *river.Job[accountEvent
 	if err = tx.QueryRow(ctx, "SELECT cursor FROM "+table+" WHERE name='account-deletion' FOR UPDATE").Scan(&cursor); err != nil {
 		return err
 	}
-	page, err := w.auth.client.ListEvents(ctx, iam.EventQuery{After: cursor, Limit: 100})
+	page, err := w.auth.client.Events().List(ctx, iam.EventQuery{After: cursor, Limit: 100})
 	if err != nil {
 		return fmt.Errorf("account deletion event reader (expired cursors require a state resync): %w", err)
 	}
@@ -54,6 +54,7 @@ func (w *accountEventWorker) Work(ctx context.Context, _ *river.Job[accountEvent
 	}
 	return tx.Commit(ctx)
 }
+
 func accountEvents(auth *appAuth, pool *pgxpool.Pool, cfg Config) riverkit.Contribution {
 	return riverkit.NewContribution("onlydemo-account-events", func(_ context.Context, c *river.Config) error {
 		if c.Workers == nil {

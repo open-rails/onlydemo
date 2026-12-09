@@ -72,19 +72,26 @@ export function AccountPage() {
     </>
   );
 }
-// The posts the viewer bought, from ContentKit's library: deleted ones stay.
+// The posts the viewer bought, from OpenRails entitlements: deleted ones stay.
 function Library() {
   const auth = useAuth();
-  const library = useInfiniteQuery({
-    queryKey: ["library", auth.user?.id],
-    initialPageParam: "",
-    queryFn: ({ pageParam }) => billing.getEntitlements({ limit: 50, cursor: pageParam || undefined, prefix: "onlydemo:content:" }),
-    getNextPageParam: (last) => last.next_cursor || undefined,
+  const config = useQuery({
+    queryKey: ["config"],
+    queryFn: () => request<AppConfig>("/api/v1/config", {}, false),
   });
-  const items = [...new Set((library.data?.pages.flatMap((page) => page.data) ?? []).map((item) => item.entitlement.split(":")[2]).filter((item) => item?.includes("/")))];
-  if (library.isPending) return <Loading />;
+  const appId = config.data?.app_id ?? "";
+  const library = useInfiniteQuery({
+    queryKey: ["library", auth.user?.id, appId],
+    initialPageParam: "",
+    queryFn: ({ pageParam }) => billing.getEntitlements({ limit: 50, cursor: pageParam || undefined, prefix: `${appId}:content:` }),
+    getNextPageParam: (last) => last.next_cursor || undefined,
+    enabled: !!appId,
+  });
+  const versions = [...new Set((library.data?.pages.flatMap((page) => page.data) ?? []).map((item) => item.entitlement.split(":")[2]).filter(Boolean))];
+  if (config.isPending || library.isPending) return <Loading />;
+  if (config.error) return <ErrorState error={config.error} retry={() => void config.refetch()} />;
   if (library.error) return <ErrorState error={library.error} retry={() => void library.refetch()} />;
-  if (!items.length)
+  if (!versions.length)
     return (
       <EmptyState
         icon={Book02Icon}
@@ -101,7 +108,7 @@ function Library() {
   return (
     <>
       <ul className="library-list">
-        {items.map((item) => <PurchasedPost key={item} id={item.split("/")[0]} version={item.split("/")[1]} />)}
+        {versions.map((version) => <PurchasedPost key={version} version={version} />)}
       </ul>
       {library.hasNextPage && (
         <div className="pagination">
@@ -114,12 +121,13 @@ function Library() {
     </>
   );
 }
-function PurchasedPost({id, version}: {id: string; version: string}) {
+function PurchasedPost({ version }: { version: string }) {
   const auth = useAuth();
-  const post = useQuery({queryKey: ["purchased-post", auth.user?.id, id, version], queryFn: () => contentkit.contents.getByVersion(version), retry: false});
+  const post = useQuery({ queryKey: ["purchased-post", auth.user?.id, version], queryFn: () => contentkit.contents.getByVersion(version), retry: false });
   if (post.error instanceof ContentKitError && post.error.status === 404) return <li>This purchased post is no longer available. Its payment remains in Billing.</li>;
   if (post.error) return <li><ErrorState error={post.error} retry={() => void post.refetch()} /></li>;
-  return <li><Link to={`${postByIDPath(id)}?v=${encodeURIComponent(version)}`}>{post.data?.title || "Purchased post"}</Link>{post.data?.state === "deleted" && <Badge variant="outline">Deleted by its creator</Badge>}</li>;
+  const href = post.data ? `${postByIDPath(post.data.id)}?v=${encodeURIComponent(version)}` : "#";
+  return <li><Link to={href}>{post.data?.title || "Purchased post"}</Link>{post.data?.state === "deleted" && <Badge variant="outline">Deleted by its creator</Badge>}</li>;
 }
 
 function MyChannels() {
@@ -175,7 +183,6 @@ function Billing() {
     <AccountBillingScope>
       <AccountBilling
         plansHref={channelsPath}
-        defaultCurrency="USD"
         defaultCountry={config.data?.country || undefined}
       />
     </AccountBillingScope>

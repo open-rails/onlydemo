@@ -2,260 +2,365 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 
-	"github.com/gofiber/fiber/v3"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	authkitfiber "github.com/open-rails/authkit/adapters/fiber"
+	authkitgin "github.com/open-rails/authkit/adapters/gin"
 	"github.com/open-rails/authkit/iam"
 	"github.com/open-rails/authkit/verify"
 	"github.com/open-rails/contentkit"
 	"github.com/open-rails/contentkit/access"
+	ckauthkit "github.com/open-rails/contentkit/adapters/authkit"
+	"github.com/open-rails/openrails"
 	"github.com/open-rails/openrails/billing"
 	"github.com/open-rails/openrails/catalog"
 )
 
+type httpError struct {
+	status int
+	msg    string
+}
+
+func (e httpError) Error() string { return e.msg }
+
+func writeError(c *gin.Context, err error) {
+	if he, ok := err.(httpError); ok {
+		c.JSON(he.status, gin.H{"error": he.msg})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+}
+
 // Commerce belongs to OpenRails. These host routes only authorize a creator's
 // catalog edits against their channel; ContentKit stores the access rule.
-func (s *server) mountCommerce(app *fiber.App) {
-	app.Get("/api/v1/products", func(c fiber.Ctx) error {
-		product, err := s.product(c.Context(), c.Query("key"))
+func (s *server) mountCommerce(r *gin.Engine) {
+	r.GET("/api/v1/products", func(c *gin.Context) {
+		product, err := s.product(c.Request.Context(), c.Query("key"))
 		if err != nil {
-			return err
+			writeError(c, err)
+			return
 		}
-		return c.JSON(product)
+		c.JSON(http.StatusOK, product)
 	})
-	required := authkitfiber.Required(s.auth.client)
-	app.Put("/api/v1/products/:kind/:id", required, s.saveProduct)
-	app.Delete("/api/v1/products/:kind/:id", required, s.saveProduct)
-	app.Post("/api/v1/memberships/:id", required, s.freeMembership)
-	app.Delete("/api/v1/memberships/:id", required, s.freeMembership)
+	r.GET("/api/v1/channels/:id/group", func(c *gin.Context) {
+		id := c.Param("id")
+		if _, err := uuid.Parse(id); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid channel id"})
+			return
+		}
+		groupID, err := ckauthkit.ChannelScopeID(s.scope, id)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"group_id": groupID})
+	})
+	required := authkitgin.Required(s.auth.client)
+	r.PUT("/api/v1/products/:kind/:id", required, s.saveProduct)
+	r.DELETE("/api/v1/products/:kind/:id", required, s.saveProduct)
+	r.POST("/api/v1/memberships/:id", required, s.freeMembership)
+	r.DELETE("/api/v1/memberships/:id", required, s.freeMembership)
 }
 
 func (s *server) product(ctx context.Context, key string) (*billing.Product, error) {
 	parsed, err := access.ParseKey(key)
-	if err != nil || parsed.Tenant() != tenant || parsed.Kind() != access.KeyVersion && parsed.Kind() != access.KeyChannel {
-		return nil, fiber.ErrBadRequest
+	if err != nil || parsed.Tenant() != s.scope.AppID.String() || (parsed.Kind() != access.KeyVersion && parsed.Kind() != access.KeyChannel) {
+		return nil, httpError{http.StatusBadRequest, "invalid product access key"}
 	}
 	// Products keep their immutable billing identity across an entitlement
 	// migration. Find the product granting this exact edition, not its old key.
-	page, err := s.billing.client.ListProducts(ctx, billing.ProductListParams{Entitlements: []string{key}})
-	if err != nil || len(page.Items) == 0 {
-		return nil, err
+	var items []billing.Product
+	for p, err := range s.billing.client.Catalog().ListProducts(ctx, billing.ProductListParams{Entitlements: []string{key}}) {
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, p)
+		if len(items) > 1 {
+			return nil, httpError{http.StatusConflict, "More than one product grants this item; reconcile its catalog before editing"}
+		}
 	}
-	if len(page.Items) != 1 {
-		return nil, fiber.NewError(409, "More than one product grants this item; reconcile its catalog before editing")
+	if len(items) == 0 {
+		return nil, nil
 	}
-	return &page.Items[0], nil
+	return &items[0], nil
 }
 
 var amountPattern = regexp.MustCompile(`^[0-9]{1,8}(\.[0-9]{1,2})?$`)
 
-func priceMicros(amount string) (int64, error) {
-	if !amountPattern.MatchString(amount) {
-		return 0, fiber.NewError(400, "Use a USD amount with at most two decimal places")
+func parsePriceAmount(raw string) (catalog.Decimal, int64, error) {
+	if !amountPattern.MatchString(raw) {
+		return "", 0, httpError{http.StatusBadRequest, "Use a USD amount with at most two decimal places"}
 	}
-	parts := strings.SplitN(amount, ".", 2)
-	whole, _ := strconv.ParseInt(parts[0], 10, 64)
-	var cents int64
-	if len(parts) == 2 {
-		cents, _ = strconv.ParseInt(parts[1]+strings.Repeat("0", 2-len(parts[1])), 10, 64)
+	cents, err := catalog.Decimal(raw).ParseInt64(2)
+	if err != nil {
+		return "", 0, httpError{http.StatusBadRequest, "Use a USD amount with at most two decimal places"}
 	}
-	return whole*1_000_000 + cents*10_000, nil
+	return catalog.FormatDecimal(cents, 2), cents, nil
 }
 
-func (s *server) saveProduct(c fiber.Ctx) error {
-	who, ok := verify.IdentityFromContext(c.Context())
+func (s *server) saveProduct(c *gin.Context) {
+	ctx := c.Request.Context()
+	who, ok := verify.IdentityFromContext(ctx)
 	if !ok {
-		return fiber.ErrUnauthorized
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
 	}
-	id := c.Params("id")
+	id := c.Param("id")
 	if _, err := uuid.Parse(id); err != nil {
-		return fiber.ErrBadRequest
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
 	}
+	appKey := s.scope.AppID.String()
+	kind := c.Param("kind")
 	var key access.Key
 	var channel, name string
 	required := []string{}
 	var err error
-	switch c.Params("kind") {
+	switch kind {
 	case "channels":
-		g, e := s.content.Client().GetChannel(c.Context(), id, contentkit.GetChannelQuery{})
+		g, e := s.content.Client().GetChannel(ctx, id, contentkit.GetChannelQuery{})
 		if e != nil {
-			return fiber.ErrNotFound
+			c.AbortWithStatus(http.StatusNotFound)
+			return
 		}
 		channel, name = id, g.Name
-		key, err = access.ChannelKey(tenant, id)
+		key, err = access.ChannelKey(appKey, id)
 	case "contents":
-		post, e := s.content.Client().GetContent(c.Context(), id, contentkit.GetContentQuery{})
+		post, e := s.content.Client().GetContent(ctx, id, contentkit.GetContentQuery{})
 		if e != nil {
-			return fiber.ErrNotFound
+			c.AbortWithStatus(http.StatusNotFound)
+			return
 		}
 		channel, name = post.ChannelID, post.Title
 		if len(post.Versions) != 1 {
-			return fiber.NewError(409, "A post purchase requires exactly one edition with an access rule")
+			c.JSON(http.StatusConflict, gin.H{"error": "A post purchase requires exactly one edition with an access rule"})
+			return
 		}
 		version := post.Versions[0]
-		key, err = access.VersionKey(tenant, id, version.ID)
+		key, err = access.VersionKey(appKey, version.ID)
 		rule := version.Access
 		if post.ChannelID != "" {
 			rule = &post.Access
 		}
 		if rule == nil {
-			return fiber.NewError(409, "The post has no access rule")
+			c.JSON(http.StatusConflict, gin.H{"error": "The post has no access rule"})
+			return
 		}
 		if rule.Level == access.ChannelPPV {
-			membership, e := access.ChannelKey(tenant, rule.ChannelID)
+			membership, e := access.ChannelKey(appKey, rule.ChannelID)
 			if e != nil {
-				return e
+				writeError(c, e)
+				return
 			}
 			required = []string{membership.String()}
 		}
 	default:
-		return fiber.ErrNotFound
+		c.AbortWithStatus(http.StatusNotFound)
+		return
 	}
 	if err != nil {
-		return fiber.ErrBadRequest
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
 	}
 	permission := access.ChannelSettingsManage
-	if c.Method() == "DELETE" && c.Params("kind") == "contents" {
+	if c.Request.Method == http.MethodDelete && kind == "contents" {
 		permission = access.ChannelContentWrite
 	}
-	allowed, err := s.auth.client.Can(c.Context(), who, iam.GroupByID(channel), channelPerm(permission))
+	groupID, err := ckauthkit.ChannelScopeID(s.scope, channel)
 	if err != nil {
-		return err
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	allowed, err := s.auth.client.Can(ctx, who, iam.GroupByID(groupID), channelPerm(permission))
+	if err != nil {
+		writeError(c, err)
+		return
 	}
 	if !allowed {
-		return fiber.ErrForbidden
+		c.AbortWithStatus(http.StatusForbidden)
+		return
 	}
 	var body struct {
 		Amount     string `json:"amount"`
 		RenewHours int    `json:"renew_hours"`
 	}
-	if c.Method() != "DELETE" {
-		if err := c.Bind().Body(&body); err != nil {
-			return err
+	var decimalAmount catalog.Decimal
+	var cents int64
+	if c.Request.Method != http.MethodDelete {
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
 		}
-	}
-	var amount int64
-	if c.Method() != "DELETE" {
-		amount, err = priceMicros(body.Amount)
+		decimalAmount, cents, err = parsePriceAmount(strings.TrimSpace(body.Amount))
 		if err != nil {
-			return err
+			writeError(c, err)
+			return
 		}
-		if c.Params("kind") == "contents" && amount < 500_000 || c.Params("kind") == "entities" && amount > 0 && amount < 1_000_000 {
-			return fiber.NewError(400, "The price is below the minimum")
+		if kind == "contents" && cents < 50 || kind == "channels" && cents > 0 && cents < 100 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "The price is below the minimum"})
+			return
 		}
-		if c.Params("kind") == "contents" && body.RenewHours != 0 || c.Params("kind") == "entities" && amount > 0 && body.RenewHours != 720 {
-			return fiber.NewError(400, "Memberships renew every 30 days; post purchases are one time")
+		if kind == "contents" && body.RenewHours != 0 || kind == "channels" && cents > 0 && body.RenewHours != 720 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Memberships renew every 30 days; post purchases are one time"})
+			return
 		}
 	}
-	product, err := s.product(c.Context(), key.String())
+	product, err := s.product(ctx, key.String())
 	if err != nil {
-		return err
+		writeError(c, err)
+		return
 	}
+	cat := s.billing.client.Catalog()
 	if product == nil {
-		if c.Method() == "DELETE" {
-			return c.JSON(nil)
+		if c.Request.Method == http.MethodDelete {
+			c.JSON(http.StatusOK, nil)
+			return
 		}
-		product, err = s.billing.client.CreateProduct(c.Context(), billing.CreateProductParams{Key: key.String(), DisplayName: name, Entitlements: []string{key.String()}, RequiredEntitlements: required, Description: "OnlyDemo paid access"})
+		product, err = cat.CreateProduct(ctx, billing.CreateProductParams{
+			Key:                  key.String(),
+			DisplayName:          name,
+			Entitlements:         []string{key.String()},
+			RequiredEntitlements: required,
+			Description:          "OnlyDemo paid access",
+		})
 	} else {
-		product, err = s.billing.client.UpdateProduct(c.Context(), product.ID, billing.UpdateProductParams{DisplayName: catalog.Value(name), RequiredEntitlements: catalog.Value(required), Description: catalog.Value("OnlyDemo paid access"), Archived: catalog.Value(c.Method() == "DELETE")})
+		product, err = cat.UpdateProduct(ctx, product.ID, billing.UpdateProductParams{
+			DisplayName:          catalog.Value(name),
+			RequiredEntitlements: catalog.Value(required),
+			Description:          catalog.Value("OnlyDemo paid access"),
+			Archived:             catalog.Value(c.Request.Method == http.MethodDelete),
+		})
 	}
 	if err != nil {
-		return err
+		writeError(c, err)
+		return
 	}
-	if c.Method() == "DELETE" {
-		return c.JSON(product)
+	if c.Request.Method == http.MethodDelete {
+		c.JSON(http.StatusOK, product)
+		return
 	}
-	if amount == 0 {
+	if cents == 0 {
 		// Retire paid prices; existing subscriptions remain under the terms accepted.
 		for _, price := range product.Prices {
-			if _, err := s.billing.client.UpdatePrice(c.Context(), price.ID, billing.UpdatePriceParams{Archived: catalog.Value(true)}); err != nil {
-				return err
+			if _, err := cat.UpdatePrice(ctx, price.ID, billing.UpdatePriceParams{Archived: catalog.Value(true)}); err != nil {
+				writeError(c, err)
+				return
 			}
 		}
-		if _, err := s.billing.client.UpdateProduct(c.Context(), product.ID, billing.UpdateProductParams{Description: catalog.Value(membershipGrantNote)}); err != nil {
-			return err
+		if _, err := cat.UpdateProduct(ctx, product.ID, billing.UpdateProductParams{Description: catalog.Value(membershipGrantNote)}); err != nil {
+			writeError(c, err)
+			return
 		}
 	} else {
-		price := billing.CreatePriceParams{ProductID: product.ID, Key: "default", UnitAmount: amount, Currency: "USD"}
+		price := billing.CreatePriceParams{
+			ProductID:       product.ID,
+			Key:             "default",
+			Kind:            catalog.PriceFixed,
+			Currency:        "USD",
+			FixedPriceTerms: &billing.FixedPriceTerms{UnitAmount: decimalAmount},
+		}
 		if body.RenewHours > 0 {
 			price.BillingIntervalHours = &body.RenewHours
 			price.AccessDurationHours = &body.RenewHours
 		}
-		if _, err := s.billing.client.CreatePrice(c.Context(), price); err != nil {
-			return err
+		if _, err := cat.CreatePrice(ctx, price); err != nil {
+			writeError(c, err)
+			return
 		}
 	}
-	product, err = s.billing.client.GetProduct(c.Context(), product.ID)
+	product, err = cat.GetProduct(ctx, product.ID)
 	if err != nil {
-		return err
+		writeError(c, err)
+		return
 	}
-	return c.JSON(product)
+	c.JSON(http.StatusOK, product)
 }
 
 const membershipGrantNote = "OnlyDemo free membership"
 
-func (s *server) freeMembership(c fiber.Ctx) error {
-	who, ok := verify.IdentityFromContext(c.Context())
+func (s *server) freeMembership(c *gin.Context) {
+	ctx := c.Request.Context()
+	who, ok := verify.IdentityFromContext(ctx)
 	if !ok {
-		return fiber.ErrUnauthorized
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
 	}
-	live, err := s.auth.live(c.Context(), who.Subject)
+	live, err := s.auth.live(ctx, who.Subject)
 	if err != nil {
-		return err
+		writeError(c, err)
+		return
 	}
 	if !live {
-		return fiber.ErrForbidden
+		c.AbortWithStatus(http.StatusForbidden)
+		return
 	}
-	key, err := access.ChannelKey(tenant, c.Params("id"))
+	channelID := c.Param("id")
+	key, err := access.ChannelKey(s.scope.AppID.String(), channelID)
 	if err != nil {
-		return fiber.ErrBadRequest
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
 	}
-	entity, err := s.content.Client().GetChannel(c.Context(), c.Params("id"), contentkit.GetChannelQuery{})
+	entity, err := s.content.Client().GetChannel(ctx, channelID, contentkit.GetChannelQuery{})
 	if err != nil || entity.State != "active" {
-		return fiber.ErrNotFound
+		c.AbortWithStatus(http.StatusNotFound)
+		return
 	}
-	product, err := s.product(c.Context(), key.String())
+	product, err := s.product(ctx, key.String())
 	if err != nil {
-		return err
+		writeError(c, err)
+		return
 	}
 	if product == nil {
-		return fiber.ErrNotFound
+		c.AbortWithStatus(http.StatusNotFound)
+		return
 	}
 	customer, err := billing.ParseCustomerID(who.Subject)
 	if err != nil {
-		return fiber.ErrForbidden
+		c.AbortWithStatus(http.StatusForbidden)
+		return
 	}
-	page, err := s.billing.client.ListProductAccess(c.Context(), billing.ProductAccessListParams{CustomerIDs: []billing.CustomerID{customer}, ProductIDs: []billing.ProductID{product.ID}, LiveOnly: true, PageRequest: billing.PageRequest{Limit: 100}})
-	if err != nil {
-		return err
-	}
-	var free []billing.ProductAccessGrant
-	for _, grant := range page.Items {
-		if grant.SourceType == billing.ProductAccessSourceGrant && grant.Note != nil && *grant.Note == membershipGrantNote {
+	ent := s.billing.client.Entitlements()
+	var free []billing.EntitlementGrant
+	for grant, err := range ent.ListGrants(ctx, billing.EntitlementGrantListParams{
+		CustomerIDs: []billing.CustomerID{customer},
+		ProductIDs:  []billing.ProductID{product.ID},
+		LiveOnly:    true,
+	}) {
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		if grant.GrantReason != nil && *grant.GrantReason == billing.GrantReasonComp && grant.Note != nil && *grant.Note == membershipGrantNote {
 			free = append(free, grant)
 		}
 	}
-	if c.Method() == "DELETE" {
+	if c.Request.Method == http.MethodDelete {
 		for _, grant := range free {
-			if err := s.billing.client.RevokeProductAccess(c.Context(), grant.ID, billing.RevokeProductAccessParams{Reason: "Member left the free channel membership"}); err != nil {
-				return err
+			if _, err := ent.Revoke(ctx, grant.ID, billing.RevokeEntitlementGrantParams{Reason: "Member left the free channel membership"}); err != nil {
+				writeError(c, err)
+				return
 			}
 		}
 	} else {
 		if product.Archived || len(product.Prices) > 0 || product.Description != membershipGrantNote {
-			return fiber.NewError(409, "This channel does not offer a free membership")
+			c.JSON(http.StatusConflict, gin.H{"error": "This channel does not offer a free membership"})
+			return
 		}
 		if len(free) == 0 {
 			note := membershipGrantNote
-			_, err = s.billing.client.CreateProductAccess(c.Context(), billing.CreateProductAccessBatchParams{IdempotencyKey: "membership:" + uuid.NewString(), Items: []billing.CreateProductAccessParams{{CustomerID: customer, ProductID: product.ID, Reason: billing.GrantReasonComp, Note: &note}}})
-			if err != nil {
-				return err
+			if _, err := ent.CreateGrant(ctx, billing.CreateEntitlementGrantParams{
+				CustomerID: customer,
+				ProductID:  product.ID,
+				Reason:     billing.GrantReasonComp,
+				Note:       &note,
+			}, openrails.WithIdempotencyKey("membership:"+uuid.NewString())); err != nil {
+				writeError(c, err)
+				return
 			}
 		}
 	}
-	return c.SendStatus(204)
+	c.Status(http.StatusNoContent)
 }

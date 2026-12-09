@@ -1,14 +1,11 @@
-# OnlyDemo's content model for ContentKit (contentkit.Config). Media
+# OnlyDemo's content model for ContentKit (contentkit.Config). Scope, media
 # presets, schemas and secrets are wired in contentkit.go.
-tenant: onlydemo
 content:
   languages: [en]
   channels:
     creation: users
     route: c
     entitled: true
-    # Per editor: 60 files an hour, 100 GiB a day; 500 GiB stored per channel.
-    uploads: {files_per_hour: 60, bytes_per_day: 107374182400, quota_bytes: 536870912000}
   content_kinds:
     # A creator post: one hidden version holding mixed images and videos,
     # owned by one primary channel across all versions.

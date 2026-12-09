@@ -19,7 +19,7 @@ describe("unfinished purchase keys", () => {
     vi.resetModules();
     const reloaded = await import("./purchase-key");
     expect(reloaded.purchaseKey("buyer", "price")).toBe(first);
-    reloaded.observePurchase("buyer", "price", first, "processing");
+    reloaded.observePurchase("buyer", "price", first, "open");
     expect(reloaded.purchaseKey("buyer", "price")).toBe(first);
   });
 
@@ -30,7 +30,7 @@ describe("unfinished purchase keys", () => {
     expect(purchaseKey("buyer-a", "price-a")).toBe(first);
   });
 
-  it.each(["complete", "expired", "canceled"] as const)("releases an authoritative %s order, without letting an old response clear a new attempt", (status) => {
+  it.each(["complete", "expired"] as const)("releases an authoritative %s checkout, without letting an old response clear a new attempt", (status) => {
     const first = purchaseKey("buyer", "price");
     observePurchase("buyer", "price", first, status);
     const second = purchaseKey("buyer", "price");

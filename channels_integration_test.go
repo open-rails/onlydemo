@@ -8,6 +8,7 @@ import (
 
 	"github.com/open-rails/authkit/iam"
 	"github.com/open-rails/contentkit/access"
+	ckauthkit "github.com/open-rails/contentkit/adapters/authkit"
 	"github.com/open-rails/openrails/billing"
 )
 
@@ -16,6 +17,7 @@ import (
 func TestChannelsOnContentKit(t *testing.T) {
 	h := newHarness(t, harnessOptions{minio: true})
 	ctx := h.ctx
+	appID := h.cfg.ContentScope.AppID.String()
 	owner := h.register("owner", "127.0.0.2")
 	fan := h.register("fanatic", "127.0.0.3")
 	editor := h.register("editor", "127.0.0.4")
@@ -40,13 +42,17 @@ func TestChannelsOnContentKit(t *testing.T) {
 	if g["name"] != "Studio" || g["owner_user_id"] != owner.id || g["auth_scope"] != id {
 		t.Fatalf("channel group: %v", g)
 	}
+	groupID, err := ckauthkit.ChannelScopeID(h.cfg.ContentScope, id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	eventually(t, "the channel's AuthKit group", func() bool {
-		roles, err := h.srv.auth.client.GroupRoles(ctx, iam.GroupByID(id), []iam.Subject{iam.UserSubject(owner.id)})
+		roles, err := h.srv.auth.client.Groups().Roles(ctx, iam.GroupByID(groupID), []iam.Subject{iam.UserSubject(owner.id)})
 		return err == nil && roles[iam.UserSubject(owner.id)] == channelOwnerRole
 	})
 	fan.call("POST", contentkitPrefix+"/v1/channels", map[string]any{"slug": "studio",
 		"names": []map[string]string{{"language": "en", "kind": "name", "name": "Again"}}}, "", 409)
-	owner.call("PUT", "/auth/v1/groups/"+id+"/members/users/"+editor.id, map[string]any{"role": "channel:editor"}, "", 200)
+	owner.call("PUT", "/auth/v1/groups/"+groupID+"/members/users/"+editor.id, map[string]any{"role": "channel:editor"}, "", 200)
 
 	// A members-only post needs no offer on its channel: it stays locked,
 	// selling nothing, until the channel sells a membership (here a free one).
@@ -126,30 +132,36 @@ func TestChannelsOnContentKit(t *testing.T) {
 		t.Fatalf("a member reads the comments %v", got)
 	}
 	// Its media too: the owner's upload to the post's version opens to members.
-	image := testPNG(t, 64, 64, color.RGBA{0, 0, 200, 255})
-	owner.putVersion(members, membersVersion, "images/one.png", image, "image/png")
-	read := contentkitPrefix + "/v1/media/post/" + members + "/versions/" + membersVersion
+	img := testPNG(t, 64, 64, color.RGBA{0, 0, 200, 255})
+	owner.putVersion(membersVersion, "images/one.png", img, "image/png")
+	read := contentkitPrefix + "/v1/media/post/" + membersVersion
 	if got := fan.call("GET", read, nil, "", 200); got["access"] != "full" {
 		t.Fatalf("a member reads the post's media with access %v", got["access"])
 	}
 	if got := anon.call("GET", read, nil, "", 200); got["access"] != "none" {
 		t.Fatalf("an anonymous reader reads the post's media with access %v", got["access"])
 	}
-	fan.presignVersion(members, membersVersion, "images/two.png", image, "image/png", 403)
+	fan.presignVersion(membersVersion, "images/two.png", img, "image/png", 403)
 	fan.call("DELETE", join, nil, "", 204)
 	if fan.opens(members) {
 		t.Fatal("leaving kept the members-only post open")
 	}
 
 	// Native OpenRails products grant the stable ContentKit access keys.
-	groupKey, _ := access.ChannelKey(tenant, id)
-	contentKey, _ := access.VersionKey(tenant, paid, paidVersion)
+	groupKey, _ := access.ChannelKey(appID, id)
+	contentKey, _ := access.VersionKey(appID, paidVersion)
 	product := func(key access.Key) billing.Product {
-		page, err := h.srv.billing.client.ListProducts(ctx, billing.ProductListParams{Keys: []string{key.String()}})
-		if err != nil || len(page.Items) != 1 {
-			t.Fatalf("products for %s: %v %v", key, page, err)
+		var items []billing.Product
+		for p, err := range h.srv.billing.client.Catalog().ListProducts(ctx, billing.ProductListParams{Keys: []string{key.String()}}) {
+			if err != nil {
+				t.Fatalf("products for %s: %v", key, err)
+			}
+			items = append(items, p)
 		}
-		return page.Items[0]
+		if len(items) != 1 {
+			t.Fatalf("products for %s: %v", key, items)
+		}
+		return items[0]
 	}
 	owner.call("PUT", offer, map[string]any{"amount": "4.99", "renew_hours": 720}, "", 200)
 	fan.groupPrice(id)
@@ -163,7 +175,7 @@ func TestChannelsOnContentKit(t *testing.T) {
 	fan.call("POST", join, nil, "", 409)
 	owner.call("PUT", "/api/v1/products/contents/"+paid, map[string]any{"amount": "2.50"}, "", 200)
 	fan.contentPrice(paid)
-	if p := product(contentKey); p.DisplayName != "Paid" || len(p.Prices) != 1 || p.Prices[0].UnitAmount != 2_500_000 {
+	if p := product(contentKey); p.DisplayName != "Paid" || len(p.Prices) != 1 || p.Prices[0].FixedPriceTerms == nil || p.Prices[0].FixedPriceTerms.UnitAmount != "2.5" {
 		t.Fatalf("post product: %+v", p)
 	}
 	owner.call("DELETE", offer, nil, "", 200)
@@ -176,7 +188,7 @@ func TestChannelsOnContentKit(t *testing.T) {
 	if path := owner.put(kindChannel, id, "cover/banner.png", cover, "image/png"); path == "" {
 		t.Fatal("no committed cover")
 	}
-	owner.call("PUT", "/auth/v1/groups/"+id+"/members/users/"+editor.id, map[string]any{"role": "channel:owner"}, "", 200)
+	owner.call("PUT", "/auth/v1/groups/"+groupID+"/members/users/"+editor.id, map[string]any{"role": "channel:owner"}, "", 200)
 	editor.presign(kindChannel, id, "cover/banner.png", cover, "image/png", 200)
 
 	// A deleted post is gone for those who never bought it.
@@ -188,7 +200,7 @@ func TestChannelsOnContentKit(t *testing.T) {
 	owner.call("DELETE", contentkitPrefix+"/v1/channels/"+id, nil, "", 204)
 	fan.call("GET", contentkitPrefix+"/v1/channels/"+id, nil, "", 404)
 	eventually(t, "the channel's AuthKit group retired", func() bool {
-		g, err := h.srv.auth.client.Group(ctx, iam.GroupByID(id))
+		g, err := h.srv.auth.client.Groups().Get(ctx, iam.GroupByID(groupID))
 		return err != nil || g.DeletedAt != nil
 	})
 }

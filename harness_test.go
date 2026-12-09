@@ -1,8 +1,8 @@
 package main
 
 // Integration harness on real services: PostgreSQL (app, AuthKit, OpenRails,
-// ContentKit and River, each test in schemas of its own), OpenRails's nmimock
-// gateway on loopback and an S3 bucket.
+// ContentKit, User Intelligence and River, each test in schemas of its own),
+// OpenRails's nmimock gateway on loopback and an S3 bucket.
 //
 //	DEMO_TEST_DATABASE_URL   PostgreSQL with PGroonga; each test's schemas are dropped after it
 //	DEMO_TEST_S3_ENDPOINT    e.g. http://127.0.0.1:9000 (MinIO); a bucket is created and emptied.
@@ -40,9 +40,15 @@ import (
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
 	"github.com/jonboulle/clockwork"
 	"github.com/open-rails/authkit/iam"
+	"github.com/open-rails/contentkit"
+	"github.com/open-rails/contentkit/access"
 	"github.com/open-rails/contentkit/media"
-	"github.com/open-rails/openrails"
+	"github.com/open-rails/openrails/billing"
+	"github.com/open-rails/openrails/billing/ops"
+	"github.com/open-rails/openrails/embedded"
 	"github.com/open-rails/openrails/openrailstest/nmimock"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 )
 
 const (
@@ -51,16 +57,17 @@ const (
 )
 
 type harness struct {
-	t      *testing.T
-	ctx    context.Context
-	cfg    Config
-	pool   *pgxpool.Pool
-	srv    *server
-	base   string
-	nmi    *nmimock.Mock
-	clock  *clockwork.FakeClock // nil: real time
-	s3     *s3.Client
-	bucket string
+	t           *testing.T
+	ctx         context.Context
+	cfg         Config
+	pool        *pgxpool.Pool
+	srv         *server
+	billingJobs *river.Client[pgx.Tx]
+	base        string
+	nmi         *nmimock.Mock
+	clock       *clockwork.FakeClock // nil: real time
+	s3          *s3.Client
+	bucket      string
 }
 
 type harnessOptions struct {
@@ -68,7 +75,7 @@ type harnessOptions struct {
 	clock bool
 	// minio needs DEMO_TEST_S3_ENDPOINT: real uploads land in its bucket.
 	minio             bool
-	providerWriteMode string
+	providerWriteMode ops.ProviderWrites
 }
 
 func newHarness(t *testing.T, o harnessOptions) *harness {
@@ -90,13 +97,32 @@ func newHarness(t *testing.T, o harnessOptions) *harness {
 	t.Cleanup(h.nmi.Close)
 
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
-	h.cfg = Config{AuthTenantID: iam.NewTenantID(), AuthTenantSlug: "onlydemo", AuthSchema: "od_auth_" + suffix, BillingSchema: "od_bill_" + suffix,
-		RiverSchema: "od_river_" + suffix, ContentSchema: "od_ck_" + suffix, AuthKeysPath: "", AuthAudience: "demo-test",
-		Merchant: testMerchant(openrails.NMIPSP{Environment: openrails.EnvironmentSandbox, GatewayID: nmiTestAccount, SecurityKey: "nmimock-security-key",
-			WebhookSigningSecret: "nmimock-webhook-secret", TokenizationKey: "nmimock-tokenization"}.PSPConfig())}
+	tenantID := iam.NewTenantID()
+	ctid, err := contentkit.ParseTenantID(tenantID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.cfg = Config{
+		AuthTenantID:   tenantID,
+		AuthTenantSlug: "onlydemo",
+		AuthSchema:     "od_auth_" + suffix,
+		BillingSchema:  "od_bill_" + suffix,
+		RiverSchema:    "od_river_" + suffix,
+		CRMSchema:      "od_crm_" + suffix,
+		ContentSchema:  "od_ck_" + suffix,
+		ContentScope:   contentkit.Scope{TenantID: ctid, AppID: contentkit.NewAppID()},
+		AuthKeysPath:   "",
+		Merchant: testMerchant(embedded.NMIPSP{
+			Environment:          billing.EnvironmentSandbox,
+			GatewayID:            nmiTestAccount,
+			SecurityKey:          "nmimock-security-key",
+			WebhookSigningSecret: "nmimock-webhook-secret",
+			TokenizationKey:      "nmimock-tokenization",
+		}.PSPConfig()),
+	}
 	h.cfg.ProviderWriteMode = o.providerWriteMode
 	if h.cfg.ProviderWriteMode == "" {
-		h.cfg.ProviderWriteMode = openrails.ProviderWritesFull
+		h.cfg.ProviderWriteMode = ops.ProviderWritesFull
 	}
 	h.pool = testPool(t, ctx, dbURL, h.cfg)
 
@@ -105,51 +131,68 @@ func newHarness(t *testing.T, o harnessOptions) *harness {
 		t.Fatal(err)
 	}
 	h.base = "http://" + listener.Addr().String()
-	h.cfg.DatabaseURL, h.cfg.PublicURL, h.cfg.ReturnOrigins, h.cfg.AuthIssuer = h.pool.Config().ConnString(), h.base, []string{h.base}, h.base
+	h.cfg.DatabaseURL, h.cfg.PublicURL, h.cfg.AuthIssuer = h.pool.Config().ConnString(), h.base, h.base
 
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
-	endpoint, access, secret := os.Getenv("DEMO_TEST_S3_ENDPOINT"), os.Getenv("DEMO_TEST_S3_ACCESS_KEY"), os.Getenv("DEMO_TEST_S3_SECRET_KEY")
+	endpoint, accessKey, secret := os.Getenv("DEMO_TEST_S3_ENDPOINT"), os.Getenv("DEMO_TEST_S3_ACCESS_KEY"), os.Getenv("DEMO_TEST_S3_SECRET_KEY")
 	switch {
 	case o.minio && endpoint == "":
 		t.Skip("DEMO_TEST_S3_ENDPOINT is required")
 	case !o.minio:
 		fake := httptest.NewServer(gofakes3.New(s3mem.New()).Server())
 		t.Cleanup(fake.Close)
-		endpoint, access, secret = fake.URL, "demo-test", "demo-test-secret"
+		endpoint, accessKey, secret = fake.URL, "demo-test", "demo-test-secret"
 	}
 	h.bucket = "demo-" + suffix
-	h.s3 = testS3Client(endpoint, access, secret)
+	h.s3 = testS3Client(endpoint, accessKey, secret)
 	if _, err = h.s3.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &h.bucket}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(h.removeBucket)
-	h.cfg.Media = mediaConfig{S3Endpoint: endpoint, S3PublicEndpoint: endpoint, S3Bucket: h.bucket, S3Region: "us-east-1",
-		S3AccessKeyID: access, S3SecretKey: secret, URL: "http://127.0.0.1:9", Delivery: media.DeliverCookie, CookieDomain: "localhost",
-		TokenKey: "k1:" + base64.StdEncoding.EncodeToString(key)}
+	h.cfg.Media = mediaConfig{
+		S3Endpoint: endpoint, S3PublicEndpoint: endpoint, S3Bucket: h.bucket, S3Region: "us-east-1",
+		S3AccessKeyID: accessKey, S3SecretKey: secret, URL: "http://127.0.0.1:9", Delivery: media.DeliverCookie, CookieDomain: "localhost",
+		TokenKey: "k1:" + base64.StdEncoding.EncodeToString(key),
+	}
 
 	if err = initializeDatabase(ctx, h.cfg, h.pool); err != nil {
 		t.Fatal(err)
 	}
-	opts := billingOptions{Sandbox: &openrails.ProviderSandboxConfig{NMIGatewayURL: h.nmi.URL()}}
-	if h.clock != nil {
-		opts.Test = func(d *openrails.Deps) { d.Clock = h.clock }
+	opts := billingOptions{
+		Test: func(d *embedded.Deps) {
+			d.ProviderEndpoints = embedded.ProviderEndpoints{NMIGatewayURL: h.nmi.URL()}
+			if h.clock != nil {
+				d.Clock = h.clock
+			}
+		},
 	}
 	if h.srv, err = startServer(ctx, h.cfg, h.pool, opts); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(h.srv.Close)
-	go func() { _ = h.srv.app.Listener(listener) }()
-	t.Cleanup(func() { _ = h.srv.app.Shutdown() })
+	h.billingJobs, err = river.NewClient(riverpgxv5.New(h.pool), &river.Config{Schema: billingSchema(h.cfg) + "_river"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{Handler: h.srv.router, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = httpSrv.Serve(listener) }()
+	t.Cleanup(func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	})
 	return h
 }
 
 // testS3Client administers the test bucket outside the media store.
-func testS3Client(endpoint, access, secret string) *s3.Client {
-	return s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String(endpoint), UsePathStyle: true,
-		Credentials:                credentials.NewStaticCredentialsProvider(access, secret, ""),
+func testS3Client(endpoint, accessKey, secret string) *s3.Client {
+	return s3.New(s3.Options{
+		Region: "us-east-1", BaseEndpoint: aws.String(endpoint), UsePathStyle: true,
+		Credentials:                credentials.NewStaticCredentialsProvider(accessKey, secret, ""),
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
-		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired})
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
+	})
 }
 
 // testPool connects to the test database and drops cfg's schemas afterwards.
@@ -161,7 +204,17 @@ func testPool(t *testing.T, ctx context.Context, url string, cfg Config) *pgxpoo
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		for _, s := range []string{cfg.AuthSchema, cfg.BillingSchema, cfg.RiverSchema, cfg.ContentSchema, contentRiverSchema(cfg), mediaWorkerSchema(cfg)} {
+		for _, s := range []string{
+			cfg.AuthSchema,
+			cfg.BillingSchema,
+			billingSchema(cfg) + "_river",
+			cfg.RiverSchema,
+			crmSchema(cfg),
+			cfg.ContentSchema,
+			contentAccountsSchema(cfg),
+			contentRiverSchema(cfg),
+			mediaWorkerSchema(cfg),
+		} {
 			if _, err := pool.Exec(cleanup, "DROP SCHEMA IF EXISTS "+pgx.Identifier{s}.Sanitize()+" CASCADE"); err != nil {
 				t.Errorf("drop schema %s: %v", s, err)
 			}
@@ -192,14 +245,17 @@ func (h *harness) removeBucket() {
 }
 
 // testMerchant is the demo merchant selling through psp, keyed by its rail.
-func testMerchant(psp openrails.PSPConfig) openrails.MerchantDeclaration {
-	return openrails.MerchantDeclaration{Slug: "onlydemo", DisplayName: "OnlyDemo", PSPs: map[string]openrails.PSPConfig{string(psp.Rail): psp}}
+func testMerchant(psp billing.PSPConfig) billing.MerchantDocument {
+	return billing.MerchantDocument{Slug: "onlydemo", DisplayName: "OnlyDemo", PSPs: billing.PSPs{string(psp.Rail): psp}}
 }
 
 func (h *harness) client(ip string) *http.Client {
 	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(ip)}}
-	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: dialer.DialContext},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     &http.Transport{DialContext: dialer.DialContext},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 type peer struct {
@@ -208,21 +264,31 @@ type peer struct {
 	id     string
 	token  string
 	client *http.Client
+	dpop   *dpopClient
 }
 
-// register signs a new person up and in, each from its own loopback address.
+// register creates a verified account and signs in over HTTP from its own loopback address.
 func (h *harness) register(name, ip string) peer {
-	p := peer{h: h, name: name, client: h.client(ip)}
-	res, raw := p.do("POST", "/auth/v1/register", map[string]any{"identifier": name + "@example.test", "username": name, "password": testPassword}, "")
-	if res.StatusCode/100 != 2 {
-		h.t.Fatalf("register %s: %d %s", name, res.StatusCode, raw)
+	dp, err := newDPoPClient()
+	if err != nil {
+		h.t.Fatal(err)
 	}
-	login := p.call("POST", "/auth/v1/password/login", map[string]any{"identifier": name + "@example.test", "password": testPassword}, "", 200)
+	p := peer{h: h, name: name, client: h.client(ip), dpop: dp}
+	email := name + "@example.test"
+	user, err := h.srv.auth.client.Users().Create(h.ctx, iam.NewUser{
+		Email:         email,
+		Username:      name,
+		Password:      testPassword,
+		EmailVerified: true,
+	})
+	if err != nil {
+		h.t.Fatalf("create user %s: %v", name, err)
+	}
+	login := p.call("POST", "/auth/v1/password/login", map[string]any{"identifier": email, "password": testPassword}, "", 200)
 	tokens, _ := login["token_set"].(map[string]any)
 	p.token, _ = tokens["access_token"].(string)
-	user, err := h.srv.auth.client.User(h.ctx, iam.UserByUsername(name))
-	if err != nil || p.token == "" {
-		h.t.Fatalf("register %s: %v %v", name, err, login)
+	if p.token == "" {
+		h.t.Fatalf("login %s returned no token: %v", name, login)
 	}
 	p.id = user.ID
 	return p
@@ -233,35 +299,50 @@ func (h *harness) anonymous(ip string) peer {
 }
 
 func (p peer) do(method, path string, body any, key string) (*http.Response, []byte) {
-	var r io.Reader
+	var data []byte
 	if body != nil {
-		data, err := json.Marshal(body)
+		var err error
+		data, err = json.Marshal(body)
 		if err != nil {
 			p.h.t.Fatal(err)
 		}
-		r = bytes.NewReader(data)
-	}
-	req, err := http.NewRequestWithContext(p.h.ctx, method, p.h.base+path, r)
-	if err != nil {
-		p.h.t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if p.token != "" {
-		req.Header.Set("Authorization", "Bearer "+p.token)
 	}
 	if key == "" && method == "POST" && strings.HasSuffix(path, "/pay") {
 		key = uuid.NewString()
 	}
-	if key != "" {
-		req.Header.Set("Idempotency-Key", key)
+	for attempt := range 2 {
+		var r io.Reader
+		if data != nil {
+			r = bytes.NewReader(data)
+		}
+		req, err := http.NewRequestWithContext(p.h.ctx, method, p.h.base+path, r)
+		if err != nil {
+			p.h.t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if p.dpop != nil && (p.token != "" || path == "/auth/v1/password/login") {
+			if err := p.dpop.attach(req, p.token); err != nil {
+				p.h.t.Fatal(err)
+			}
+		} else if p.token != "" {
+			req.Header.Set("Authorization", "Bearer "+p.token)
+		}
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		res, err := p.client.Do(req)
+		if err != nil {
+			p.h.t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if p.dpop != nil && p.dpop.observe(res) && attempt == 0 && (res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusBadRequest) {
+			continue
+		}
+		return res, raw
 	}
-	res, err := p.client.Do(req)
-	if err != nil {
-		p.h.t.Fatal(err)
-	}
-	defer res.Body.Close()
-	raw, _ := io.ReadAll(res.Body)
-	return res, raw
+	p.h.t.Fatal("unreachable")
+	return nil, nil
 }
 
 func (p peer) call(method, path string, body any, key string, status int) map[string]any {
@@ -281,9 +362,9 @@ func (p peer) call(method, path string, body any, key string, status int) map[st
 
 func ref(kind, id string) map[string]string { return map[string]string{"kind": kind, "id": id} }
 
-// postRef is a post version's media item.
-func postRef(id, version string) map[string]string {
-	return map[string]string{"kind": kindPost, "id": id, "version": version}
+// postRef is a post version's media item (versioned kinds are keyed by version id).
+func postRef(version string) map[string]string {
+	return map[string]string{"kind": kindPost, "id": version}
 }
 
 // presign asks ContentKit for an upload plan.
@@ -292,16 +373,17 @@ func (p peer) presign(kind, id, path string, data []byte, typ string, status int
 	return p.presignRef(ref(kind, id), path, data, typ, status)
 }
 
-func (p peer) presignVersion(id, version, path string, data []byte, typ string, status int) map[string]any {
+func (p peer) presignVersion(version, path string, data []byte, typ string, status int) map[string]any {
 	p.h.t.Helper()
-	return p.presignRef(postRef(id, version), path, data, typ, status)
+	return p.presignRef(postRef(version), path, data, typ, status)
 }
 
 func (p peer) presignRef(item map[string]string, path string, data []byte, typ string, status int) map[string]any {
 	p.h.t.Helper()
 	sum := sha256.Sum256(data)
-	return p.call("POST", contentkitPrefix+"/v1/media/upload/presign", map[string]any{"ref": item,
-		"path": path, "type": typ, "size": len(data), "sha256": hex.EncodeToString(sum[:])}, "", status)
+	return p.call("POST", contentkitPrefix+"/v1/media/upload/presign", map[string]any{
+		"ref": item, "path": path, "type": typ, "size": len(data), "sha256": hex.EncodeToString(sum[:]),
+	}, "", status)
 }
 
 func (p peer) put(kind, id, path string, data []byte, typ string) string {
@@ -309,9 +391,9 @@ func (p peer) put(kind, id, path string, data []byte, typ string) string {
 	return p.putRef(ref(kind, id), path, data, typ)
 }
 
-func (p peer) putVersion(id, version, path string, data []byte, typ string) string {
+func (p peer) putVersion(version, path string, data []byte, typ string) string {
 	p.h.t.Helper()
-	return p.putRef(postRef(id, version), path, data, typ)
+	return p.putRef(postRef(version), path, data, typ)
 }
 
 // putRef plays the browser SDK: presign, a checksum-bound PUT straight to
@@ -342,8 +424,11 @@ func (p peer) putRef(item map[string]string, path string, data []byte, typ strin
 		}
 	}
 	committed := plan["path"].(string)
-	p.call("POST", contentkitPrefix+"/v1/media/upload/commit", map[string]any{"ref": item,
-		"ops": []media.Op{{Op: media.OpPut, Path: committed, Blob: plan["blob"].(string)}}, "operation_id": uuid.NewString()}, "", 200)
+	p.call("POST", contentkitPrefix+"/v1/media/upload/commit", map[string]any{
+		"ref":          item,
+		"ops":          []media.Op{{Op: media.OpPut, Path: committed, Blob: plan["blob"].(string)}},
+		"operation_id": uuid.NewString(),
+	}, "", 200)
 	return committed
 }
 
@@ -429,17 +514,28 @@ func (p peer) channel(slug, name string) string {
 	return created.ID
 }
 
-// contentPrice waits for content id's paywall to offer key on sale and
-// returns the offer's OpenRails price, as the browser's Paywall reads it.
+// contentPrice returns the offer's OpenRails price, as the browser's Paywall reads it.
 func (p peer) contentPrice(id string) string {
 	post := p.call("GET", contentkitPrefix+"/v1/contents/"+id, nil, "", 200)
 	versions, _ := post["versions"].([]any)
 	if len(versions) != 1 {
 		p.h.t.Fatalf("post has no single edition: %v", post)
 	}
-	return p.productPrice("onlydemo:content:" + id + "/" + versions[0].(map[string]any)["id"].(string))
+	key, err := access.VersionKey(p.h.cfg.ContentScope.AppID.String(), versions[0].(map[string]any)["id"].(string))
+	if err != nil {
+		p.h.t.Fatal(err)
+	}
+	return p.productPrice(key.String())
 }
-func (p peer) groupPrice(id string) string { return p.productPrice("onlydemo:group:" + id) }
+
+func (p peer) groupPrice(id string) string {
+	key, err := access.ChannelKey(p.h.cfg.ContentScope.AppID.String(), id)
+	if err != nil {
+		p.h.t.Fatal(err)
+	}
+	return p.productPrice(key.String())
+}
+
 func (p peer) productPrice(key string) string {
 	p.h.t.Helper()
 	product := p.call("GET", "/api/v1/products?key="+key, nil, "", 200)
@@ -449,11 +545,12 @@ func (p peer) productPrice(key string) string {
 	}
 	return prices[0].(map[string]any)["id"].(string)
 }
+
 func (p peer) removePost(id string) {
 	p.h.t.Helper()
 	post := p.call("GET", contentkitPrefix+"/v1/contents/"+id, nil, "", 200)
 	for _, version := range post["versions"].([]any) {
-		p.call("DELETE", contentkitPrefix+"/v1/contents/"+id+"/versions/"+version.(map[string]any)["id"].(string), nil, "", 204)
+		p.call("DELETE", contentkitPrefix+"/v1/versions/"+version.(map[string]any)["id"].(string), nil, "", 204)
 	}
 }
 

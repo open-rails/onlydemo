@@ -69,7 +69,7 @@ export function PostPage() {
     setError("");
     try {
       await request(`/api/v1/products/contents/${content.id}`, {method: "DELETE"});
-      for (const version of content.versions) await contentkit.contents.removeVersion(content.id, version.id);
+      for (const version of content.versions) await contentkit.contents.removeVersion(version.id);
       await client.invalidateQueries();
       navigate(owner ? channelPath(owner) : "/");
     } catch (cause) {
@@ -124,7 +124,7 @@ export function PostPage() {
             {/* The body is the viewer's once they open the post; the description is its teaser. */}
             <div className="article-body">{content.body || content.description}</div>
           </div>
-          {version && <MediaGallery item={{ kind: "post", id: content.id, version: version.id }} className="post-gallery" label="Post media" />}
+          {version && <MediaGallery item={{ kind: "post", id: version.id }} className="post-gallery" label="Post media" />}
         </article>
         {detail.decision && !detail.decision.allowed && (
           <aside className="panel purchase-panel">

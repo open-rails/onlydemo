@@ -7,26 +7,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gofiber/fiber/v3"
-	"github.com/jackc/pgx/v5"
+	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/authkit/auth"
-	riverkit "github.com/open-rails/helpers/river"
 	"github.com/open-rails/openrails"
-	openrailsfiber "github.com/open-rails/openrails/adapters/fiber"
-	"github.com/riverqueue/river"
+	openrailsgin "github.com/open-rails/openrails/adapters/gin"
+	"github.com/open-rails/openrails/billing"
+	"github.com/open-rails/openrails/billing/ops"
+	"github.com/open-rails/openrails/catalog"
+	"github.com/open-rails/openrails/embedded"
 )
 
 type billingService struct {
-	engine *openrails.Engine
+	engine *embedded.Engine
 	client *openrails.Client
 }
 
 type billingOptions struct {
-	// Test replaces provider transports and the clock, and Sandbox the
-	// providers' sandbox endpoints, only in local integration tests.
-	Test    func(*openrails.Deps)
-	Sandbox *openrails.ProviderSandboxConfig
+	// Test replaces provider transports, endpoints and the clock only in local integration tests.
+	Test func(*embedded.Deps)
 }
 
 // newBilling runs OpenRails over the merchant's non-live PSPs (loadConfig
@@ -35,28 +34,50 @@ func newBilling(ctx context.Context, cfg Config, pool *pgxpool.Pool, accounts *b
 	if pool == nil {
 		return nil, errors.New("billing requires the host PostgreSQL pool")
 	}
-	deps := openrails.Deps{Postgres: pool, UserInfo: accounts,
-		Notifications: &openrails.NotificationChannel{Sink: accounts, Recipient: accounts.recipient}}
-	merchant := cfg.Merchant
-	merchant.Issuer = cfg.AuthIssuer
+	deps := embedded.Deps{
+		Postgres:      pool,
+		UserInfo:      accounts,
+		Notifications: accounts,
+	}
 	if options.Test != nil {
 		options.Test(&deps)
 	}
-	engine, err := openrails.New(ctx, openrails.Config{
-		Database:             openrails.DatabaseConfig{Schema: billingSchema(cfg), RiverSchema: riverSchema(cfg)},
-		ProviderWriteMode:    cfg.ProviderWriteMode,
-		Merchants:            map[string]openrails.MerchantDeclaration{"onlydemo": merchant},
-		PublicBillingBaseURL: cfg.PublicURL + "/billing",
-		ReturnOrigins:        cfg.ReturnOrigins,
-		ProviderSandbox:      options.Sandbox,
+	merchant := billing.MerchantDeclaration{
+		MerchantDocument: cfg.Merchant,
+		Issuer:           cfg.AuthIssuer,
+	}
+	engine, err := embedded.New(ctx, embedded.Config{
+		Database:  billing.DatabaseConfig{Schema: billingSchema(cfg)},
+		Merchants: []billing.MerchantDeclaration{merchant},
+		PublicURL: cfg.PublicURL + "/billing",
 	}, deps)
 	if err != nil {
 		return nil, fmt.Errorf("start OpenRails: %w", err)
 	}
-	client, err := engine.MerchantBySlug("onlydemo")
+	slug := cfg.Merchant.Slug
+	if slug == "" {
+		slug = "onlydemo"
+	}
+	merchantID, err := engine.DeclaredMerchant(slug)
 	if err != nil {
 		_ = engine.Close(ctx)
 		return nil, err
+	}
+	client, err := engine.Merchant(merchantID)
+	if err != nil {
+		_ = engine.Close(ctx)
+		return nil, err
+	}
+	controls := ops.UpdateMerchantControlsParams{
+		CatalogSource: catalog.Value(billing.CatalogSourceDashboard),
+		Reason:        "onlydemo startup configuration",
+	}
+	if cfg.ProviderWriteMode != "" {
+		controls.Writes = catalog.Value(cfg.ProviderWriteMode)
+	}
+	if _, err := client.Merchant().UpdateControls(ctx, controls); err != nil {
+		_ = engine.Close(ctx)
+		return nil, fmt.Errorf("set OpenRails merchant controls: %w", err)
 	}
 	return &billingService{engine: engine, client: client}, nil
 }
@@ -68,20 +89,19 @@ func billingSchema(cfg Config) string {
 	return "billing"
 }
 
-func (b *billingService) RiverJobs() riverkit.Contribution { return b.engine.RiverJobs() }
-
-// Start binds OpenRails to the host's River fleet.
-func (b *billingService) Start(ctx context.Context, fleet *river.Client[pgx.Tx]) error {
-	return b.engine.Start(ctx, openrails.WithRiverClient(fleet))
+// Start starts OpenRails' own River workers in <billing_schema>_river.
+func (b *billingService) Start(ctx context.Context) error {
+	return b.engine.Start(ctx)
 }
 
-// Mount serves billing at /billing/v1: the storefront, a customer's orders
+// Mount serves billing at /billing/v1: the storefront, a customer's checkouts
 // for native OpenRails prices, billing management and the
 // merchant API for site admins.
-func (b *billingService) Mount(app *fiber.App, authenticator auth.Authenticator) error {
-	return openrailsfiber.Mount(app, b.engine, openrails.Routes{
-		Auth: authenticator, Prefix: "/billing",
-		RouteGroups: openrails.RouteGroups{Admin: true},
+func (b *billingService) Mount(router *gin.Engine, authenticator auth.Authenticator) error {
+	return openrailsgin.Mount(router, b.engine, embedded.Routes{
+		Auth:        authenticator,
+		Prefix:      "/billing",
+		RouteGroups: embedded.RouteGroups{Admin: true},
 	})
 }
 
@@ -93,8 +113,7 @@ func (b *billingService) Ready(ctx context.Context) error {
 	return b.engine.Ready(ctx)
 }
 
-// requireReady refuses to serve unless OpenRails is ready. Call it after
-// River composition, which Ready also checks.
+// requireReady refuses to serve unless OpenRails is ready.
 func (b *billingService) requireReady(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

@@ -8,19 +8,18 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	riverkit "github.com/open-rails/helpers/river"
-	"github.com/open-rails/openrails"
 	"github.com/riverqueue/river"
 )
 
-// Compose all contributors before constructing the one host-owned client.
-func newJobs(ctx context.Context, pool *pgxpool.Pool, cfg Config, auth *appAuth, billing *billingService) (*river.Client[pgx.Tx], error) {
+// Compose host contributors (AuthKit + account deletion event reader) before
+// constructing the host-owned River client. OpenRails and ContentKit each run
+// their own River queues in their respective *_river schemas.
+func newJobs(ctx context.Context, pool *pgxpool.Pool, cfg Config, auth *appAuth) (*river.Client[pgx.Tx], error) {
 	contributions := []riverkit.Contribution{
 		auth.client.RiverJobs(),
-		billing.RiverJobs(),
 		accountEvents(auth, pool, cfg),
 	}
-	queues := map[string]river.QueueConfig{openrails.QueueBilling: {MaxWorkers: 4}}
-	return riverkit.New(ctx, pool, &river.Config{Schema: riverSchema(cfg), Queues: queues}, contributions...)
+	return riverkit.New(ctx, pool, &river.Config{Schema: riverSchema(cfg)}, contributions...)
 }
 
 func stopJobs(ctx context.Context, client *river.Client[pgx.Tx]) error {

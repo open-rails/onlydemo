@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -56,13 +57,13 @@ var seedCreators = []seedCreator{
 // row is made by the same AuthKit, ContentKit and OpenRails code paths. It is
 // idempotent: a creator's channel and posts are reused by handle and title.
 func seed(ctx context.Context, base string, out io.Writer) error {
-	return withAuth(ctx, func(a *appAuth) error { return seedWith(ctx, base, a, out) })
+	return withAuth(ctx, func(a *appAuth, _ Config) error { return seedWith(ctx, base, a, out) })
 }
 
 func seedWith(ctx context.Context, base string, a *appAuth, out io.Writer) error {
 	for i, creator := range seedCreators {
 		c := newAPIClient(base, net.IPv4(127, 0, 1, byte(i+1)))
-		if err := c.signIn(ctx, creator.username); err != nil {
+		if err := c.signIn(ctx, a, creator.username); err != nil {
 			return fmt.Errorf("%s: %w", creator.username, err)
 		}
 		channel, err := c.channel(ctx, creator.channel, creator.name)
@@ -97,9 +98,6 @@ func seedWith(ctx context.Context, base string, a *appAuth, out io.Writer) error
 		}
 		fmt.Fprintf(out, "seeded @%s (%d posts)\n", creator.channel, len(creator.posts))
 	}
-	if err := markSeedCreatorsVerified(ctx, a); err != nil {
-		return err
-	}
 	fmt.Fprintf(out, "creator logins: <username>@example.test / %s\n", seedPassword)
 	return nil
 }
@@ -117,35 +115,20 @@ func postRule(policy, channel string) map[string]any {
 	return map[string]any{"level": "public"}
 }
 
-// Registration leaves addresses unproven, and AuthKit refuses new sign-in
-// methods until one is proven. The example.test addresses cannot receive mail,
-// so seed vouches for its own display accounts. AuthKit retires the password
-// on a proof that does not show it, so the vouch restates it.
-func markSeedCreatorsVerified(ctx context.Context, a *appAuth) error {
-	for _, creator := range seedCreators {
-		user, err := a.client.User(ctx, iam.UserByEmail(creator.username+"@example.test"))
-		if err != nil {
-			return fmt.Errorf("%s: account not found: %v", creator.username, err)
-		}
-		if !user.EmailVerified {
-			verified, password := true, seedPassword
-			if _, err := a.client.UpdateUser(ctx, iam.SystemIdentity(), user.ID, iam.UserUpdate{EmailVerified: &verified, Password: &password}); err != nil {
-				return fmt.Errorf("%s verify: %w", creator.username, err)
-			}
-		}
-	}
-	return nil
-}
-
 // apiClient is one person on a running server, from its own loopback
-// address: AuthKit rate-limits registration per peer.
+// address: AuthKit rate-limits sign-in per peer.
 type apiClient struct {
 	base, token, id string
 	client          *http.Client
+	dpop            *dpopClient
 }
 
 func newAPIClient(base string, ip net.IP) *apiClient {
-	return &apiClient{base: base, client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+	dp, err := newDPoPClient()
+	if err != nil {
+		panic(err)
+	}
+	return &apiClient{base: base, dpop: dp, client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
 		DialContext: (&net.Dialer{LocalAddr: &net.TCPAddr{IP: ip}}).DialContext,
 	}}}
 }
@@ -159,51 +142,71 @@ type callError struct {
 func (e *callError) Error() string { return e.msg }
 
 func (c *apiClient) call(ctx context.Context, method, path string, body, out any) error {
-	var reader io.Reader
+	var data []byte
 	if body != nil {
-		data, err := json.Marshal(body)
+		var err error
+		if data, err = json.Marshal(body); err != nil {
+			return err
+		}
+	}
+	for attempt := range 2 {
+		var reader io.Reader
+		if data != nil {
+			reader = bytes.NewReader(data)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
 		if err != nil {
 			return err
 		}
-		reader = bytes.NewReader(data)
+		req.Header.Set("Content-Type", "application/json")
+		if c.dpop != nil && (c.token != "" || path == "/auth/v1/password/login") {
+			if err := c.dpop.attach(req, c.token); err != nil {
+				return err
+			}
+		} else if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		res, err := c.client.Do(req)
+		if err != nil {
+			return err
+		}
+		raw, rerr := io.ReadAll(res.Body)
+		res.Body.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if c.dpop != nil && c.dpop.observe(res) && attempt == 0 && (res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusBadRequest) {
+			continue
+		}
+		if res.StatusCode >= 300 {
+			return &callError{res.StatusCode, fmt.Sprintf("%s %s returned %d: %s", method, path, res.StatusCode, raw)}
+		}
+		if out == nil || len(raw) == 0 {
+			return nil
+		}
+		return json.Unmarshal(raw, out)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	res, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	raw, err := io.ReadAll(res.Body)
-	if err != nil {
-		return err
-	}
-	if res.StatusCode >= 300 {
-		return &callError{res.StatusCode, fmt.Sprintf("%s %s returned %d: %s", method, path, res.StatusCode, raw)}
-	}
-	if out == nil || len(raw) == 0 {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
+	return nil
 }
 
-// signIn registers username if new and signs in.
-func (c *apiClient) signIn(ctx context.Context, username string) error {
-	credentials := map[string]any{"identifier": username + "@example.test", "password": seedPassword}
+// signIn ensures username exists (creating it verified via AuthKit when absent,
+// since self-registration requires email verification) and signs in over HTTP.
+func (c *apiClient) signIn(ctx context.Context, a *appAuth, username string) error {
+	email := username + "@example.test"
+	credentials := map[string]any{"identifier": email, "password": seedPassword}
 	var result struct {
 		TokenSet struct {
 			AccessToken string `json:"access_token"`
 		} `json:"token_set"`
 	}
 	if err := c.call(ctx, "POST", "/auth/v1/password/login", credentials, &result); err != nil {
-		if err = c.call(ctx, "POST", "/auth/v1/register", map[string]any{"identifier": username + "@example.test", "username": username, "password": seedPassword}, nil); err != nil {
-			return err
+		if _, cerr := a.client.Users().Create(ctx, iam.NewUser{
+			Email:         email,
+			Username:      username,
+			Password:      seedPassword,
+			EmailVerified: true,
+		}); cerr != nil && !errors.Is(cerr, iam.ErrEmailInUse) && !errors.Is(cerr, iam.ErrUsernameInUse) {
+			return cerr
 		}
 		if err = c.call(ctx, "POST", "/auth/v1/password/login", credentials, &result); err != nil {
 			return err
@@ -286,7 +289,7 @@ func (c *apiClient) removePost(ctx context.Context, id string) error {
 		return err
 	}
 	for _, version := range post.Versions {
-		if err := c.call(ctx, "DELETE", contentkitPrefix+"/v1/contents/"+id+"/versions/"+version.ID, nil, nil); err != nil {
+		if err := c.call(ctx, "DELETE", contentkitPrefix+"/v1/versions/"+version.ID, nil, nil); err != nil {
 			return err
 		}
 	}
