@@ -120,10 +120,15 @@ func postRule(policy, channel string) map[string]any {
 type apiClient struct {
 	base, token, id string
 	client          *http.Client
+	dpop            *dpopClient
 }
 
 func newAPIClient(base string, ip net.IP) *apiClient {
-	return &apiClient{base: base, client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+	dp, err := newDPoPClient()
+	if err != nil {
+		panic(err)
+	}
+	return &apiClient{base: base, dpop: dp, client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
 		DialContext: (&net.Dialer{LocalAddr: &net.TCPAddr{IP: ip}}).DialContext,
 	}}}
 }
@@ -137,38 +142,51 @@ type callError struct {
 func (e *callError) Error() string { return e.msg }
 
 func (c *apiClient) call(ctx context.Context, method, path string, body, out any) error {
-	var reader io.Reader
+	var data []byte
 	if body != nil {
-		data, err := json.Marshal(body)
+		var err error
+		if data, err = json.Marshal(body); err != nil {
+			return err
+		}
+	}
+	for attempt := range 2 {
+		var reader io.Reader
+		if data != nil {
+			reader = bytes.NewReader(data)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
 		if err != nil {
 			return err
 		}
-		reader = bytes.NewReader(data)
+		req.Header.Set("Content-Type", "application/json")
+		if c.dpop != nil && (c.token != "" || path == "/auth/v1/password/login") {
+			if err := c.dpop.attach(req, c.token); err != nil {
+				return err
+			}
+		} else if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		res, err := c.client.Do(req)
+		if err != nil {
+			return err
+		}
+		raw, rerr := io.ReadAll(res.Body)
+		res.Body.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if c.dpop != nil && c.dpop.observe(res) && attempt == 0 && (res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusBadRequest) {
+			continue
+		}
+		if res.StatusCode >= 300 {
+			return &callError{res.StatusCode, fmt.Sprintf("%s %s returned %d: %s", method, path, res.StatusCode, raw)}
+		}
+		if out == nil || len(raw) == 0 {
+			return nil
+		}
+		return json.Unmarshal(raw, out)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	res, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	raw, err := io.ReadAll(res.Body)
-	if err != nil {
-		return err
-	}
-	if res.StatusCode >= 300 {
-		return &callError{res.StatusCode, fmt.Sprintf("%s %s returned %d: %s", method, path, res.StatusCode, raw)}
-	}
-	if out == nil || len(raw) == 0 {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
+	return nil
 }
 
 // signIn ensures username exists (creating it verified via AuthKit when absent,

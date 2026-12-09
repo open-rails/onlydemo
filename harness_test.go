@@ -264,11 +264,16 @@ type peer struct {
 	id     string
 	token  string
 	client *http.Client
+	dpop   *dpopClient
 }
 
 // register creates a verified account and signs in over HTTP from its own loopback address.
 func (h *harness) register(name, ip string) peer {
-	p := peer{h: h, name: name, client: h.client(ip)}
+	dp, err := newDPoPClient()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	p := peer{h: h, name: name, client: h.client(ip), dpop: dp}
 	email := name + "@example.test"
 	user, err := h.srv.auth.client.Users().Create(h.ctx, iam.NewUser{
 		Email:         email,
@@ -294,35 +299,50 @@ func (h *harness) anonymous(ip string) peer {
 }
 
 func (p peer) do(method, path string, body any, key string) (*http.Response, []byte) {
-	var r io.Reader
+	var data []byte
 	if body != nil {
-		data, err := json.Marshal(body)
+		var err error
+		data, err = json.Marshal(body)
 		if err != nil {
 			p.h.t.Fatal(err)
 		}
-		r = bytes.NewReader(data)
-	}
-	req, err := http.NewRequestWithContext(p.h.ctx, method, p.h.base+path, r)
-	if err != nil {
-		p.h.t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if p.token != "" {
-		req.Header.Set("Authorization", "Bearer "+p.token)
 	}
 	if key == "" && method == "POST" && strings.HasSuffix(path, "/pay") {
 		key = uuid.NewString()
 	}
-	if key != "" {
-		req.Header.Set("Idempotency-Key", key)
+	for attempt := range 2 {
+		var r io.Reader
+		if data != nil {
+			r = bytes.NewReader(data)
+		}
+		req, err := http.NewRequestWithContext(p.h.ctx, method, p.h.base+path, r)
+		if err != nil {
+			p.h.t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if p.dpop != nil && (p.token != "" || path == "/auth/v1/password/login") {
+			if err := p.dpop.attach(req, p.token); err != nil {
+				p.h.t.Fatal(err)
+			}
+		} else if p.token != "" {
+			req.Header.Set("Authorization", "Bearer "+p.token)
+		}
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		res, err := p.client.Do(req)
+		if err != nil {
+			p.h.t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if p.dpop != nil && p.dpop.observe(res) && attempt == 0 && (res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusBadRequest) {
+			continue
+		}
+		return res, raw
 	}
-	res, err := p.client.Do(req)
-	if err != nil {
-		p.h.t.Fatal(err)
-	}
-	defer res.Body.Close()
-	raw, _ := io.ReadAll(res.Body)
-	return res, raw
+	p.h.t.Fatal("unreachable")
+	return nil, nil
 }
 
 func (p peer) call(method, path string, body any, key string, status int) map[string]any {
