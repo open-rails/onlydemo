@@ -70,7 +70,7 @@ export function ChannelPage() {
             New post
           </Button>
         )}
-        {group.access?.member && <LeaveFreeMembership id={group.id} />}
+        {group.access?.member && group.access.key && <LeaveFreeMembership id={group.id} accessKey={group.access.key} />}
       </ChannelBanner>
       <Tabs value={tab} onValueChange={(value) => setTab(String(value))} className="my-4">
         <TabsList variant="line" aria-label="Channel sections" className="w-full">
@@ -108,9 +108,9 @@ export function ChannelPage() {
   );
 }
 
-function LeaveFreeMembership({id}: {id: string}) {
+function LeaveFreeMembership({ id, accessKey }: { id: string; accessKey: string }) {
   const query = useQueryClient();
-  const product = useQuery({queryKey: ["product", `onlydemo:group:${id}`], queryFn: () => request<Product | null>(`/api/v1/products?key=onlydemo:group:${id}`)});
+  const product = useQuery({ queryKey: ["product", accessKey], queryFn: () => request<Product | null>(`/api/v1/products?key=${encodeURIComponent(accessKey)}`) });
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
   if (product.data?.description !== "OnlyDemo free membership") return null;

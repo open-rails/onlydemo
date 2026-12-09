@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/url"
+
+	"github.com/open-rails/contentkit/access"
 )
 
 // smoke walks a running server through a creator's and a fan's journeys on
@@ -15,6 +17,12 @@ import (
 // and three posts, the locked feed, joining and leaving, a post's offer and
 // deletions. Payments are TestNMIBillingEndToEnd's.
 func smoke(ctx context.Context, base string, out io.Writer) error {
+	return withAuth(ctx, func(a *appAuth, cfg Config) error {
+		return smokeWith(ctx, base, a, cfg.ContentScope.AppID.String(), out)
+	})
+}
+
+func smokeWith(ctx context.Context, base string, a *appAuth, appID string, out io.Writer) error {
 	suffix := make([]byte, 3)
 	_, _ = rand.Read(suffix)
 	run := "smoke" + hex.EncodeToString(suffix)
@@ -26,10 +34,10 @@ func smoke(ctx context.Context, base string, out io.Writer) error {
 		fmt.Fprintf(out, "ok  %s\n", what)
 		return nil
 	}
-	if err := step("creator signs up", creator.signIn(ctx, run+"c")); err != nil {
+	if err := step("creator signs up", creator.signIn(ctx, a, run+"c")); err != nil {
 		return err
 	}
-	if err := step("fan signs up", fan.signIn(ctx, run+"f")); err != nil {
+	if err := step("fan signs up", fan.signIn(ctx, a, run+"f")); err != nil {
 		return err
 	}
 	channel, err := creator.channel(ctx, run, "Smoke "+run)
@@ -116,7 +124,7 @@ func smoke(ctx context.Context, base string, out io.Writer) error {
 	var library struct {
 		Items []struct{} `json:"data"`
 	}
-	err = fan.call(ctx, "GET", "/billing/v1/me/entitlements?prefix=onlydemo:content:", nil, &library)
+	err = fan.call(ctx, "GET", "/billing/v1/me/entitlements?prefix="+url.QueryEscape(access.ContentPrefix(appID)), nil, &library)
 	if err == nil && len(library.Items) != 0 {
 		err = fmt.Errorf("library holds %d items", len(library.Items))
 	}

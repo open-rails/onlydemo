@@ -11,8 +11,8 @@ export const contentkit = createContentKitClient({
   credentials: "include",
 });
 
-// A post's media is its one version's item.
-export const postRef = (id: string, version: string): RefBody => ({ kind: "post", id, version });
+// A post's media is its one version's item (versioned kinds are keyed by version id).
+export const postRef = (version: string): RefBody => ({ kind: "post", id: version });
 export const channelRef = (id: string): RefBody => ({ kind: "channel", id });
 export const userRef = (id: string): RefBody => ({ kind: "user", id });
 

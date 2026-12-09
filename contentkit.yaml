@@ -1,6 +1,5 @@
-# OnlyDemo's content model for ContentKit (contentkit.Config). Media
+# OnlyDemo's content model for ContentKit (contentkit.Config). Scope, media
 # presets, schemas and secrets are wired in contentkit.go.
-tenant: onlydemo
 content:
   languages: [en]
   channels:

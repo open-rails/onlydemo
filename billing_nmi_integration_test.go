@@ -1,36 +1,52 @@
 package main
 
 // NMI billing end to end on real services: PostgreSQL (app, AuthKit,
-// OpenRails, ContentKit, River) and OpenRails's nmimock gateway on loopback.
-// One fake clock drives OpenRails and the gateway, so a renewal is a clock
-// step, not a wait.
+// OpenRails, ContentKit, User Intelligence, River) and OpenRails's nmimock
+// gateway on loopback. One fake clock drives OpenRails and the gateway, so a
+// renewal is a clock step, not a wait.
 
 import (
+	"net/url"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/open-rails/authkit/iam"
-	"github.com/open-rails/openrails"
+	"github.com/open-rails/contentkit/access"
 	"github.com/open-rails/openrails/billing"
+	"github.com/open-rails/openrails/billing/ops"
 	"github.com/open-rails/openrails/openrailstest/nmimock"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 )
 
-func TestProviderWritesReadOnly(t *testing.T) {
-	h := newHarness(t, harnessOptions{providerWriteMode: openrails.ProviderWritesReadOnly})
-	buyer := h.register("readonlybuyer", "127.0.0.2")
-	psps, err := h.srv.billing.client.ListPSPs(h.ctx, billing.PSPListParams{})
-	if err != nil || len(psps.Items) != 1 {
-		t.Fatalf("PSPs: %v %v", psps, err)
+func (p peer) firstPSPID() string {
+	p.h.t.Helper()
+	cfg := p.call("GET", "/billing/v1/me/config", nil, "", 200)
+	payment, _ := cfg["payment"].(map[string]any)
+	psps, _ := payment["psps"].([]any)
+	if len(psps) != 1 {
+		p.h.t.Fatalf("expected 1 armed PSP in /billing/v1/me/config, got: %v", cfg)
 	}
+	id, _ := psps[0].(map[string]any)["psp_id"].(string)
+	if id == "" {
+		p.h.t.Fatalf("PSP missing psp_id: %v", psps[0])
+	}
+	return id
+}
+
+func TestProviderWritesReadOnly(t *testing.T) {
+	h := newHarness(t, harnessOptions{providerWriteMode: ops.ProviderWritesReadOnly})
+	buyer := h.register("readonlybuyer", "127.0.0.2")
+	pspID := buyer.firstPSPID()
 	result := buyer.call("POST", "/billing/v1/me/payment-methods", map[string]any{
-		"psp_id": psps.Items[0].ID, "token": h.nmi.Tokenize(nmimock.Card{Brand: "visa", Last4: "4242"}),
+		"psp_id":          pspID,
+		"token":           h.nmi.Tokenize(nmimock.Card{Brand: "visa", Last4: "4242"}),
 		"billing_details": map[string]any{"name": "Readonly Buyer"},
 	}, "readonly-card", 502)
 	// The released NMI adapter returns its provider-boundary refusal here.
 	refusal, ok := result["error"].(map[string]any)
-	if !ok || refusal["code"] != billing.CodePaymentProviderRejected {
+	if !ok || refusal["code"] != string(billing.CodePaymentProviderRejected) {
 		t.Fatalf("readonly result: %v", result)
 	}
 	if count := h.nmi.Mutations(); count != 0 {
@@ -43,6 +59,7 @@ func TestProviderWritesReadOnly(t *testing.T) {
 func TestNMIBillingEndToEnd(t *testing.T) {
 	h := newHarness(t, harnessOptions{clock: true})
 	ctx := h.ctx
+	appID := h.cfg.ContentScope.AppID.String()
 	visa := nmimock.Card{Brand: "visa", Last4: "4242"}
 
 	owner := h.register("nmiowner", "127.0.0.2")
@@ -59,16 +76,16 @@ func TestNMIBillingEndToEnd(t *testing.T) {
 		t.Fatal("posts open before any purchase")
 	}
 
-	psps, err := h.srv.billing.client.ListPSPs(ctx, billing.PSPListParams{})
-	if err != nil || len(psps.Items) != 1 {
-		t.Fatalf("PSPs: %v %v", psps, err)
-	}
-	saved := buyer.call("POST", "/billing/v1/me/payment-methods", map[string]any{"psp_id": psps.Items[0].ID,
-		"token": h.nmi.Tokenize(visa), "billing_details": map[string]any{"name": "NMI Buyer"}}, "save-card", 201)
+	pspID := buyer.firstPSPID()
+	saved := buyer.call("POST", "/billing/v1/me/payment-methods", map[string]any{
+		"psp_id":          pspID,
+		"token":           h.nmi.Tokenize(visa),
+		"billing_details": map[string]any{"name": "NMI Buyer"},
+	}, "save-card", 201)
 	method := saved["id"].(string)
 	buy := func(price, key string) {
-		order := buyer.call("POST", "/billing/v1/me/orders", map[string]any{"lines": []map[string]any{{"price_id": price}}}, key, 201)
-		h.confirm(buyer, order["id"].(string), method)
+		session := buyer.call("POST", "/billing/v1/me/checkout-sessions", map[string]any{"lines": []map[string]any{{"price_id": price}}}, key, 201)
+		h.confirm(buyer, session["id"].(string), method)
 		h.settle()
 	}
 
@@ -78,11 +95,15 @@ func TestNMIBillingEndToEnd(t *testing.T) {
 	if buyer.opens(included) || buyer.body(paid) != "Paid content" {
 		t.Fatal("buying a post opened the members-only post, or not its own body")
 	}
-	library := func() []any {
-		return buyer.call("GET", "/billing/v1/me/entitlements?prefix=onlydemo:content:", nil, "", 200)["data"].([]any)
+	wantVersionKey, err := access.VersionKey(appID, paidVersion)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if items := library(); len(items) != 1 || items[0].(map[string]any)["entitlement"] != "onlydemo:content:"+paid+"/"+paidVersion {
-		t.Fatalf("library: %v", items)
+	library := func() []any {
+		return buyer.call("GET", "/billing/v1/me/entitlements?prefix="+url.QueryEscape(access.ContentPrefix(appID)), nil, "", 200)["data"].([]any)
+	}
+	if items := library(); len(items) != 1 || items[0].(map[string]any)["entitlement"] != wantVersionKey.String() {
+		t.Fatalf("library: %v, want %s", items, wantVersionKey)
 	}
 
 	// The membership opens the channel's members-only posts.
@@ -102,7 +123,7 @@ func TestNMIBillingEndToEnd(t *testing.T) {
 	if len(library()) != 1 {
 		t.Fatal("deleting content erased the billing entitlement")
 	}
-	owner.call("PATCH", contentkitPrefix+"/v1/contents/"+paid+"/versions/"+paidVersion, map[string]any{"state": "published"}, "", 200)
+	owner.call("PATCH", contentkitPrefix+"/v1/versions/"+paidVersion, map[string]any{"state": "published"}, "", 200)
 	eventually(t, "the restore reopening the post to its purchase", func() bool { return buyer.opens(paid) })
 	if buyer.body(paid) != "Paid content" || len(library()) != 1 {
 		t.Fatal("the restored post did not reopen to the original purchase")
@@ -112,7 +133,7 @@ func TestNMIBillingEndToEnd(t *testing.T) {
 	end := *sub.CurrentPeriodEndsAt
 	h.renewAt(end)
 	sub = h.subscription(buyer.id)
-	if !sub.CurrentPeriodEndsAt.After(end) || sub.Status != "active" {
+	if !sub.CurrentPeriodEndsAt.After(end) || sub.Status != billing.SubscriptionActive {
 		t.Fatalf("renewal did not extend the membership: %s ends %v", sub.Status, sub.CurrentPeriodEndsAt)
 	}
 	if got := h.nmi.Charged(vault, ""); got != 499+999+999 {
@@ -127,7 +148,7 @@ func TestNMIBillingEndToEnd(t *testing.T) {
 		t.Fatalf("no declined renewal at NMI: %+v", declined)
 	}
 	sub = h.subscription(buyer.id)
-	if sub.Status != "past_due" {
+	if sub.Status != billing.SubscriptionPastDue {
 		t.Fatalf("declined renewal left the membership %q, want past_due", sub.Status)
 	}
 	if got := h.nmi.Charged(vault, ""); got != 499+999+999 {
@@ -141,12 +162,12 @@ func TestNMIBillingEndToEnd(t *testing.T) {
 		t.Fatal("catalog edit silently canceled an existing subscription")
 	}
 	// The host's retained-event reader cancels on account deletion and survives retry.
-	if _, err := h.srv.auth.client.DeleteUsers(ctx, iam.SystemIdentity(), []string{buyer.id}); err != nil {
+	if _, err := h.srv.auth.client.Users().Delete(ctx, iam.SystemIdentity(), []string{buyer.id}); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "account deletion cancellation", func() bool {
 		s := h.subscription(buyer.id)
-		return s.CancelScheduled || s.CanceledAt != nil || s.Status == billing.SubscriptionCanceled
+		return s.CancelScheduled || s.CanceledAt != nil || s.Status == billing.SubscriptionEnded
 	})
 	worker := accountEventWorker{auth: h.srv.auth, pool: h.pool, schema: riverSchema(h.cfg)}
 	if err := worker.Work(ctx, nil); err != nil {
@@ -157,13 +178,16 @@ func TestNMIBillingEndToEnd(t *testing.T) {
 	}
 }
 
-// confirm pays a minted session with the buyer's saved card.
-func (h *harness) confirm(p peer, orderID, method string) {
-	path := "/billing/v1/me/orders/" + orderID
-	order := p.call("GET", path, nil, "", 200)
-	done := p.call("POST", path+"/pay", map[string]any{"expected_total": order["total"], "payment": map[string]any{"payment_method_id": method}}, "", 200)
+// confirm pays a minted checkout session with the buyer's saved card.
+func (h *harness) confirm(p peer, sessionID, method string) {
+	path := "/billing/v1/me/checkout-sessions/" + sessionID
+	session := p.call("GET", path, nil, "", 200)
+	done := p.call("POST", path+"/pay", map[string]any{
+		"expected_total": session["total"],
+		"payment":        map[string]any{"payment_method_id": method},
+	}, "", 200)
 	if done["status"] != "complete" {
-		h.t.Fatalf("order %s: %v", orderID, done)
+		h.t.Fatalf("checkout session %s: %v", sessionID, done)
 	}
 }
 
@@ -173,16 +197,28 @@ func (h *harness) subscription(customer string) billing.Subscription {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	subs, err := h.srv.billing.client.ListSubscriptions(h.ctx, billing.SubscriptionListParams{CustomerID: id})
-	if err != nil || len(subs.Items) != 1 {
-		h.t.Fatalf("subscriptions of %s: %v %v", customer, subs, err)
+	var subs []billing.Subscription
+	for s, err := range h.srv.billing.client.Subscriptions().List(h.ctx, billing.SubscriptionListParams{CustomerID: id}) {
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		subs = append(subs, s)
 	}
-	return subs.Items[0]
+	if len(subs) != 1 {
+		h.t.Fatalf("subscriptions of %s: %v", customer, subs)
+	}
+	return subs[0]
 }
 
 type duePass struct{}
 
-func (duePass) Kind() string { return "openrails.dunning" }
+func (duePass) Kind() string { return "openrails.billing_pass" }
+
+type refreshMerchantJob struct {
+	MerchantID uuid.UUID `json:"merchant_id"`
+}
+
+func (refreshMerchantJob) Kind() string { return "openrails.provider_refresh_requested" }
 
 // renewAt steps the shared clock just past end and runs OpenRails's
 // scheduled due pass once, then waits for the work it accepted. OpenRails
@@ -193,27 +229,26 @@ func (h *harness) renewAt(end time.Time) {
 	h.clock.Advance(end.Add(-time.Minute).Sub(h.clock.Now()))
 	h.refresh()
 	h.clock.Advance(end.Sub(h.clock.Now()) + time.Second)
-	res, err := h.srv.jobs.Insert(h.ctx, duePass{}, &river.InsertOpts{Queue: openrails.QueueBilling})
+	res, err := h.billingJobs.Insert(h.ctx, duePass{}, &river.InsertOpts{Queue: "billing"})
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	eventually(h.t, "due pass", func() bool {
-		job, err := h.srv.jobs.JobGet(h.ctx, res.Job.ID)
+		job, err := h.billingJobs.JobGet(h.ctx, res.Job.ID)
 		return err == nil && job.State == rivertype.JobStateCompleted
 	})
 	h.settle()
 }
 
-// refresh runs a provider refresh of the PSPs to completion. Its bounded
-// catch-up snoozes between history windows; due snoozes are promoted at once.
+// refresh runs a provider refresh of the merchant's PSPs to completion.
 func (h *harness) refresh() {
 	h.t.Helper()
-	res, err := h.srv.billing.client.RefreshPSPs(h.ctx)
+	res, err := h.billingJobs.Insert(h.ctx, refreshMerchantJob{MerchantID: h.srv.billing.client.MerchantID().UUID()}, &river.InsertOpts{Queue: "provider_refresh"})
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	eventually(h.t, "provider refresh", func() bool {
-		job, err := h.srv.jobs.JobGet(h.ctx, res.JobID)
+		job, err := h.billingJobs.JobGet(h.ctx, res.Job.ID)
 		if err != nil {
 			return false
 		}
@@ -221,7 +256,7 @@ func (h *harness) refresh() {
 			h.t.Fatalf("provider refresh failed: %v", job.Errors)
 		}
 		if job.State == rivertype.JobStateScheduled && !job.ScheduledAt.After(time.Now()) {
-			_, _ = h.srv.jobs.JobRetry(h.ctx, job.ID)
+			_, _ = h.billingJobs.JobRetry(h.ctx, job.ID)
 		}
 		return job.State == rivertype.JobStateCompleted
 	})
@@ -232,18 +267,18 @@ func (h *harness) refresh() {
 // scheduled for a moment already past are promoted at once.
 func (h *harness) settle() {
 	h.t.Helper()
-	kinds := []string{"openrails.provider_operation", "openrails.subscription_converge"}
+	kinds := []string{"openrails.provider_operation", "openrails.subscription_converge", "openrails.customer_converge"}
 	eventually(h.t, "billing work", func() bool {
-		scheduled, err := h.srv.jobs.JobList(h.ctx, river.NewJobListParams().Kinds(kinds...).States(rivertype.JobStateScheduled, rivertype.JobStateRetryable).First(100))
+		scheduled, err := h.billingJobs.JobList(h.ctx, river.NewJobListParams().Kinds(kinds...).States(rivertype.JobStateScheduled, rivertype.JobStateRetryable).First(100))
 		if err != nil {
 			return false
 		}
 		for _, job := range scheduled.Jobs {
 			if !job.ScheduledAt.After(time.Now()) {
-				_, _ = h.srv.jobs.JobRetry(h.ctx, job.ID)
+				_, _ = h.billingJobs.JobRetry(h.ctx, job.ID)
 			}
 		}
-		busy, err := h.srv.jobs.JobList(h.ctx, river.NewJobListParams().Kinds(kinds...).
+		busy, err := h.billingJobs.JobList(h.ctx, river.NewJobListParams().Kinds(kinds...).
 			States(rivertype.JobStateAvailable, rivertype.JobStateRunning, rivertype.JobStatePending).First(10))
 		return err == nil && len(busy.Jobs) == 0
 	})

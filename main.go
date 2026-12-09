@@ -2,20 +2,20 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"time"
 
-	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/authkit"
-	authkitfiber "github.com/open-rails/authkit/adapters/fiber"
+	authkitgin "github.com/open-rails/authkit/adapters/gin"
 	"github.com/open-rails/contentkit"
-	"github.com/open-rails/openrails/billing"
 	"github.com/riverqueue/river"
+	uiauthkit "github.com/open-rails/user-intelligence/adapters/authkit"
 )
 
 func openDatabase(ctx context.Context) (Config, *pgxpool.Pool, error) {
@@ -62,22 +62,22 @@ func migrate(ctx context.Context) error {
 	return nil
 }
 
-func withAuth(ctx context.Context, action func(*appAuth) error) error {
+func withAuth(ctx context.Context, action func(*appAuth, Config) error) error {
 	config, pool, err := openDatabase(ctx)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	authService, err := newAuth(ctx, config, pool, billing.MerchantID{})
+	authService, err := newAuth(ctx, config, pool)
 	if err != nil {
 		return fmt.Errorf("initialize authkit: %w", err)
 	}
 	defer authService.Close()
-	return action(authService)
+	return action(authService, config)
 }
 
 func grantAdmin(ctx context.Context, userID string) error {
-	return withAuth(ctx, func(authService *appAuth) error {
+	return withAuth(ctx, func(authService *appAuth, _ Config) error {
 		if err := authService.grantAdmin(ctx, userID); err != nil {
 			return err
 		}
@@ -87,7 +87,7 @@ func grantAdmin(ctx context.Context, userID string) error {
 }
 
 func revokeAdmin(ctx context.Context, userID string) error {
-	return withAuth(ctx, func(authService *appAuth) error {
+	return withAuth(ctx, func(authService *appAuth, _ Config) error {
 		if err := authService.revokeAdmin(ctx, userID); err != nil {
 			return err
 		}
@@ -107,24 +107,36 @@ func serve(ctx context.Context) error {
 		return err
 	}
 	defer srv.Close()
+	httpServer := &http.Server{
+		Addr:              fmt.Sprintf(":%d", config.Port),
+		Handler:           srv.router,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	go func() {
 		<-ctx.Done()
-		if err := srv.app.ShutdownWithTimeout(10 * time.Second); err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			log.Printf("shutdown HTTP: %v", err)
 		}
 	}()
 	log.Printf("API listening on http://localhost:%d", config.Port)
-	return srv.app.Listen(fmt.Sprintf(":%d", config.Port))
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // server is the composed application: libraries, background jobs and HTTP.
 type server struct {
+	scope    contentkit.Scope
 	auth     *appAuth
 	billing  *billingService
 	content  *contentkit.Engine
+	crm      *uiauthkit.CRM
 	ckRoutes http.Handler
 	jobs     *river.Client[pgx.Tx]
-	app      *fiber.App
+	router   *gin.Engine
 	closers  []func()
 }
 
@@ -138,7 +150,7 @@ func (s *server) Close() {
 // compose builds the libraries, each migrating its schema in New, and the
 // app's services over them.
 func compose(ctx context.Context, config Config, pool *pgxpool.Pool, opts billingOptions) (_ *server, err error) {
-	s := &server{}
+	s := &server{scope: config.ContentScope}
 	defer func() {
 		if err != nil {
 			s.Close()
@@ -149,17 +161,21 @@ func compose(ctx context.Context, config Config, pool *pgxpool.Pool, opts billin
 		return nil, fmt.Errorf("initialize OpenRails: %w", err)
 	}
 	s.closers = append(s.closers, func() { _ = s.billing.Close(context.Background()) })
-	if s.auth, err = newAuth(ctx, config, pool, s.billing.client.MerchantID()); err != nil {
+	if s.auth, err = newAuth(ctx, config, pool); err != nil {
 		return nil, fmt.Errorf("initialize authkit: %w", err)
 	}
 	// Billing closes before the account directory it reads. The earlier closer
 	// already covers an AuthKit construction failure.
 	s.closers = append([]func(){s.auth.Close}, s.closers...)
-	if err = accounts.bind(s.auth.client, s.billing.client.MerchantID(), config.AuthIssuer); err != nil {
+	if s.crm, err = newCRM(config, pool, s.auth.client, s.billing.client.MerchantID()); err != nil {
+		return nil, fmt.Errorf("initialize user-intelligence inbox: %w", err)
+	}
+	s.auth.crm = s.crm
+	if err = accounts.bind(s.auth.client, s.crm, s.billing.client.MerchantID(), config.AuthIssuer); err != nil {
 		return nil, fmt.Errorf("bind billing accounts: %w", err)
 	}
 	s.auth.billing = s.billing
-	if s.content, err = newContentKit(ctx, config, pool, s.auth, s.billing); err != nil {
+	if s.content, err = newContentKit(ctx, config, pool, s.auth, s.billing, s.crm); err != nil {
 		return nil, fmt.Errorf("initialize ContentKit: %w", err)
 	}
 	s.closers = append(s.closers, func() { _ = s.content.Close(context.Background()) })
@@ -182,7 +198,7 @@ func startServer(ctx context.Context, config Config, pool *pgxpool.Pool, opts bi
 			s.Close()
 		}
 	}()
-	if s.jobs, err = newJobs(ctx, pool, config, s.auth, s.billing); err != nil {
+	if s.jobs, err = newJobs(ctx, pool, config, s.auth); err != nil {
 		return nil, fmt.Errorf("compose application jobs: %w", err)
 	}
 	s.closers = append(s.closers, func() {
@@ -195,7 +211,7 @@ func startServer(ctx context.Context, config Config, pool *pgxpool.Pool, opts bi
 	if err = s.auth.client.Start(ctx, authkit.WithRiverClient(s.jobs)); err != nil {
 		return nil, fmt.Errorf("start AuthKit: %w", err)
 	}
-	if err = s.billing.Start(ctx, s.jobs); err != nil {
+	if err = s.billing.Start(ctx); err != nil {
 		return nil, fmt.Errorf("start OpenRails: %w", err)
 	}
 	// OnlyDemo is one process: it serves and also works ContentKit's jobs.
@@ -208,44 +224,62 @@ func startServer(ctx context.Context, config Config, pool *pgxpool.Pool, opts bi
 	if err = s.jobs.Start(ctx); err != nil {
 		return nil, fmt.Errorf("start application jobs: %w", err)
 	}
-	if s.app, err = newApp(pool, s, config); err != nil {
+	if s.router, err = newApp(pool, s, config); err != nil {
 		return nil, fmt.Errorf("create application: %w", err)
 	}
 	return s, nil
 }
 
-func newApp(pool *pgxpool.Pool, s *server, cfg Config) (*fiber.App, error) {
-	app := fiber.New()
+func newApp(pool *pgxpool.Pool, s *server, cfg Config) (*gin.Engine, error) {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
 
-	app.Get("/dev/routes", homepage(app))
+	r.GET("/dev/routes", homepage(r))
 
-	app.Get("/health", func(c fiber.Ctx) error {
-		pingContext, cancel := context.WithTimeout(c.Context(), 2*time.Second)
+	r.GET("/health", func(c *gin.Context) {
+		pingContext, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
 		if err := pool.Ping(pingContext); err != nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable", "error": "database is unavailable"})
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable", "error": "database is unavailable"})
+			return
 		}
 		if err := s.billing.Ready(pingContext); err != nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable", "error": "billing workers are unavailable"})
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable", "error": "billing workers are unavailable"})
+			return
 		}
 		if err := s.content.Ready(pingContext); err != nil {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unavailable", "error": "content workers are unavailable"})
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable", "error": "content workers are unavailable"})
+			return
 		}
-		return c.JSON(fiber.Map{"status": "ok", "database": "ok"})
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "database": "ok"})
 	})
 
-	app.Get("/api/v1/config", publicConfiguration(cfg.TrustedCountryHeader))
-	s.mountCommerce(app)
+	r.GET("/api/v1/config", publicConfiguration(cfg.TrustedCountryHeader, cfg.ContentScope.AppID.String()))
+	s.mountCommerce(r)
+
+	// User Intelligence inbox routes behind optional AuthKit verification (inbox
+	// itself enforces user sign-in and returns 401 when unauthenticated).
+	inboxHandler := gin.WrapH(http.StripPrefix("/api/v1", s.crm.Handler()))
+	optionalAuth := authkitgin.Optional(s.auth.client)
+	r.GET("/api/v1/me/notifications", optionalAuth, inboxHandler)
+	r.GET("/api/v1/me/notifications/:id", optionalAuth, inboxHandler)
+	r.PUT("/api/v1/me/notifications/:id/read", optionalAuth, inboxHandler)
+	r.DELETE("/api/v1/me/notifications/:id/read", optionalAuth, inboxHandler)
+	r.PUT("/api/v1/me/notifications/:id/dismiss", optionalAuth, inboxHandler)
+	r.DELETE("/api/v1/me/notifications/:id/dismiss", optionalAuth, inboxHandler)
+	r.POST("/api/v1/me/feedback", optionalAuth, inboxHandler)
+
 	// ContentKit authenticates its own requests through AuthKit.
-	app.All(contentkitPrefix+"/v1/*", adaptor.HTTPHandler(s.ckRoutes))
+	r.Any(contentkitPrefix+"/v1/*path", gin.WrapH(s.ckRoutes))
 	// Site admins work on customers' billing through the merchant API.
-	if err := s.billing.Mount(app, s.auth.client.Authenticator()); err != nil {
+	if err := s.billing.Mount(r, s.auth.client.Authenticator()); err != nil {
 		return nil, err
 	}
-	// Register AuthKit endpoints on Fiber so they appear in its route table.
-	if err := authkitfiber.Mount(app, s.auth.client); err != nil {
+	// Register AuthKit endpoints on Gin so they appear in its route table.
+	if err := authkitgin.Mount(r, s.auth.client); err != nil {
 		return nil, err
 	}
-	mountFrontend(app)
-	return app, nil
+	mountFrontend(r)
+	return r, nil
 }

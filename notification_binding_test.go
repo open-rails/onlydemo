@@ -5,8 +5,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/open-rails/authkit/notify"
-	"github.com/open-rails/openrails"
+	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/openrails/billing"
 )
 
 func TestBillingAccountsFailClosedBeforeBinding(t *testing.T) {
@@ -18,13 +18,13 @@ func TestBillingAccountsFailClosedBeforeBinding(t *testing.T) {
 	if _, err := accounts.Search(ctx, "someone", 10); err == nil {
 		t.Fatal("unbound account search returned success")
 	}
-	if err := accounts.Publish(ctx, []notify.Publication{{RecipientID: uuid.NewString()}}); err == nil {
+	if err := accounts.Publish(ctx, []hnotify.Publication{{RecipientID: uuid.NewString()}}); err == nil {
 		t.Fatal("unbound publication silently succeeded")
 	}
-	if err := accounts.Withdraw(ctx, []notify.Withdrawal{{RecipientID: uuid.NewString()}}); err == nil {
+	if err := accounts.Withdraw(ctx, []hnotify.Withdrawal{{RecipientID: uuid.NewString()}}); err == nil {
 		t.Fatal("unbound withdrawal silently succeeded")
 	}
-	if _, ok, err := accounts.recipient(ctx, openrails.NotificationRecipient{}); err == nil || ok {
-		t.Fatalf("unbound identity accepted: deliver=%v err=%v", ok, err)
+	if ch := accounts.Channel(billing.MerchantID(uuid.New())); ch != nil {
+		t.Fatalf("unbound notification channel admitted merchant: %+v", ch)
 	}
 }

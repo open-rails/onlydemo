@@ -8,16 +8,20 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	riverkit "github.com/open-rails/helpers/river"
+	uiauthkit "github.com/open-rails/user-intelligence/adapters/authkit"
 )
 
-// initializeDatabase applies the host fleet and its destination-owned account
-// event cursor. OpenRails and AuthKit migrate in New; AuthKit's optional inbox
-// is ready before ContentKit migrates and adopts its existing comment receipts.
+// initializeDatabase applies the host fleet, User Intelligence's CRM/inbox
+// migrations, and the host's account event cursor. OpenRails, AuthKit and
+// ContentKit migrate their own schemas in New.
 func initializeDatabase(ctx context.Context, cfg Config, pool *pgxpool.Pool) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	if err := riverkit.ApplyMigrations(ctx, pool, riverSchema(cfg)); err != nil {
+	if err := riverkit.ApplyMigrations(ctx, pool, riverkit.MigrationOptions{Schema: riverSchema(cfg)}); err != nil {
 		return fmt.Errorf("host River migrations: %w", err)
+	}
+	if err := uiauthkit.Migrate(ctx, pool, crmSchema(cfg)); err != nil {
+		return fmt.Errorf("user-intelligence CRM migrations: %w", err)
 	}
 	jobs := pgx.Identifier{riverSchema(cfg), "river_job"}.Sanitize()
 	var running bool

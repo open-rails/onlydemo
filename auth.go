@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"log"
@@ -11,26 +11,34 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/authkit"
+	"github.com/open-rails/authkit/adapters/logsender"
 	"github.com/open-rails/authkit/iam"
+	"github.com/open-rails/authkit/keys"
 	"github.com/open-rails/contentkit"
 	"github.com/open-rails/contentkit/access"
+	ckauthkit "github.com/open-rails/contentkit/adapters/authkit"
 	"github.com/open-rails/openrails/billing"
+	uiauthkit "github.com/open-rails/user-intelligence/adapters/authkit"
 )
 
 var (
 	rbac = authkit.NewRoles()
 
-	// ContentKit's staff permissions, declared in the root scope.
-	contentkitPerms = rbac.Root.Declare(access.Names(access.Permissions()...)...)
+	// ContentKit's app and tenant permissions, declared on their personas.
+	appPersona      = rbac.Persona("app")
+	tenantPersona   = rbac.Persona("tenant")
+	appPerms        = declareAppPerms()
+	tenantAvatars   = tenantPersona.Declare(ckauthkit.TenantPermission(access.AvatarsWrite))[0]
 
-	// A channel's AuthKit group (ContentKit provisions it, keyed by the
-	// channel's id) holds what ContentKit checks there: content:write edits
-	// the channel's posts, settings:manage the channel and host catalog,
-	// media:write its images. Owners hold all; editors write posts.
+	// A channel's AuthKit group (ContentKit provisions it under ChannelScopeID)
+	// holds what ContentKit checks there: content:write edits the channel's
+	// posts, settings:manage the channel and host catalog, media:write its
+	// images. Owners hold all; editors write posts.
 	channelPersona      = rbac.Persona(kindChannel)
 	channelPerms        = channelPersona.Declare(access.ChannelPermissions()...)
 	channelSettingsRead = channelPersona.Permission("settings", "read")
@@ -40,31 +48,40 @@ var (
 	// Site admins are ContentKit staff and run billing for customers.
 	customersRead   = rbac.Root.Permission(billing.RootCustomerRead.Resource(), billing.RootCustomerRead.Action())
 	customersUpdate = rbac.Root.Permission(billing.RootCustomerManage.Resource(), billing.RootCustomerManage.Action())
-	adminRole       = rbac.Root.Role("admin", append([]iam.Grant{customersRead, customersUpdate},
+	adminRole       = rbac.Root.Role("admin", append([]iam.Grant{customersRead, customersUpdate, tenantAvatars},
 		staffGrants(access.ContentWrite, access.ContentViewRestricted, access.EntitiesWrite, access.ChannelsWrite,
-			access.CommentsModerate, access.CommentsBan, access.ModerationReview, access.AvatarsWrite)...)...)
+			access.CommentsModerate, access.CommentsBan, access.ModerationReview)...)...)
 )
+
+func declareAppPerms() map[access.Permission]iam.Perm {
+	out := make(map[access.Permission]iam.Perm, len(access.Permissions()))
+	for _, p := range access.Permissions() {
+		out[p] = appPersona.Declare(ckauthkit.AppPermission(p))[0]
+	}
+	return out
+}
 
 func channelPerm(name string) iam.Perm {
 	i := slices.IndexFunc(channelPerms, func(p iam.Perm) bool { return p.String() == name })
 	return channelPerms[i]
 }
 
-// staffGrants are the declared ContentKit permissions among ps.
 func staffGrants(ps ...access.Permission) []iam.Grant {
-	var out []iam.Grant
-	for _, p := range contentkitPerms {
-		if slices.Contains(ps, access.Permission(p.String())) {
-			out = append(out, p)
+	out := make([]iam.Grant, 0, len(ps))
+	for _, p := range ps {
+		if perm, ok := appPerms[p]; ok {
+			out = append(out, perm)
 		}
 	}
 	return out
 }
 
 type appAuth struct {
-	client  *authkit.Client
-	billing *billingService
-	content *contentkit.Engine
+	client     *authkit.Client
+	keyWatch   *keys.FileSource
+	billing    *billingService
+	content    *contentkit.Engine
+	crm        *uiauthkit.CRM
 }
 
 func (a *appAuth) Close() {
@@ -73,63 +90,97 @@ func (a *appAuth) Close() {
 	if err := a.client.Close(ctx); err != nil {
 		log.Printf("close AuthKit: %v", err)
 	}
+	if a.keyWatch != nil {
+		a.keyWatch.Close()
+	}
 }
 
-// newAuth builds AuthKit; New creates or upgrades its tables.
-func newAuth(ctx context.Context, config Config, pool *pgxpool.Pool, merchant billing.MerchantID) (*appAuth, error) {
+// newAuth builds AuthKit; New creates or upgrades its tables and provisions the
+// tenant and app authorization groups ContentKit binds to.
+func newAuth(ctx context.Context, config Config, pool *pgxpool.Pool) (*appAuth, error) {
 	a := &appAuth{}
-	keys, totpKey, err := authKeys(config.AuthKeysPath)
+	keySource, keyWatch, err := authKeySource(config.AuthKeysPath)
 	if err != nil {
 		return nil, err
 	}
+	a.keyWatch = keyWatch
+	groups := append(slices.Clone(iam.DefaultRouteGroups()), iam.RouteInvitations)
 	client, err := authkit.New(ctx, authkit.Config{
+		Issuer:          config.AuthIssuer,
+		FrontendURL:     config.PublicURL,
+		Tenancy:         authkit.TenancyMulti,
 		DefaultTenantID: config.AuthTenantID,
-		Notifications:   notificationConfig(config, merchant),
 		Database:        authkit.DatabaseConfig{Schema: strings.TrimSpace(config.AuthSchema), RiverSchema: riverSchema(config)},
-		HTTP:            &authkit.HTTPConfig{DirectPeerIP: true, APIPath: "/auth", RefreshCookie: true},
+		HTTP:            &authkit.HTTPConfig{DirectPeerIP: true, Groups: groups},
 		Roles:           rbac,
-		Token: authkit.TokenConfig{
-			Issuer:              config.AuthIssuer,
-			IssuedAudiences:     []string{config.AuthAudience},
-			ExpectedAudiences:   []string{config.AuthAudience},
-			AccessTokenDuration: 15 * time.Minute,
-		},
-		Registration: authkit.RegistrationConfig{
-			NativeUserMode: iam.RegistrationModeOpen,
-			Verification:   iam.RegistrationVerificationOptional,
-		},
-		Keys: keys,
-		TwoFactor: authkit.TwoFactorConfig{
-			Mode:          iam.TwoFactorOptional,
-			Methods:       []iam.TwoFactorMethod{iam.TwoFactorTOTP, iam.TwoFactorEmail},
-			TOTPSecretKey: totpKey,
-		},
-	}, authkit.Deps{Postgres: pool, Email: logEmail{}, OnPurge: a.purgeDeletedAccount})
+		Registration:    iam.RegistrationModeOpen,
+		TwoFactor:       iam.TwoFactorOptional,
+	}, authkit.Deps{
+		Postgres:  pool,
+		KeySource: keySource,
+		Email:     logsender.Sender{},
+		OnPurge:   a.purgeDeletedAccount,
+	})
 	if err != nil {
+		if keyWatch != nil {
+			keyWatch.Close()
+		}
 		return nil, err
 	}
 	if err := ensureTenant(ctx, client, config.AuthTenantID, config.AuthTenantSlug); err != nil {
 		_ = client.Close(ctx)
+		if keyWatch != nil {
+			keyWatch.Close()
+		}
 		return nil, err
+	}
+	if !config.ContentScope.AppID.IsZero() {
+		if err := ensureContentGroups(ctx, client, config.AuthTenantID, config.ContentScope); err != nil {
+			_ = client.Close(ctx)
+			if keyWatch != nil {
+				keyWatch.Close()
+			}
+			return nil, err
+		}
 	}
 	a.client = client
 	return a, nil
 }
 
-// ensureTenant names the tenant, creating it if missing. AuthKit migration
-// 0026 named existing tenants tenant-<hex>, and CreateTenant refuses the same
-// ID under another name, so rename first.
+// ensureTenant names the tenant, creating it if missing.
 func ensureTenant(ctx context.Context, client *authkit.Client, id iam.TenantID, slug string) error {
-	if _, err := client.RenameTenant(ctx, id, slug); err != nil && !errors.Is(err, iam.ErrTenantNotFound) {
+	if _, err := client.Tenants().Rename(ctx, id, slug); err != nil && !errors.Is(err, iam.ErrTenantNotFound) {
 		return fmt.Errorf("name tenant %q: %w", slug, err)
 	}
-	if err := client.CreateTenant(ctx, iam.Tenant{ID: id, Slug: slug}); err != nil {
+	if err := client.Tenants().Create(ctx, iam.Tenant{ID: id, Slug: slug}); err != nil {
 		return fmt.Errorf("create tenant %q: %w", slug, err)
 	}
 	return nil
 }
 
-// riverSchema is the host fleet's schema, which AuthKit and OpenRails share.
+// ensureContentGroups ensures the tenant and app AuthKit groups exist for
+// ContentKit's app authorization binding.
+func ensureContentGroups(ctx context.Context, client *authkit.Client, tenantID iam.TenantID, scope contentkit.Scope) error {
+	tenantP, err := client.Persona("tenant")
+	if err != nil {
+		return err
+	}
+	appP, err := client.Persona("app")
+	if err != nil {
+		return err
+	}
+	for _, g := range []iam.NewGroup{
+		{ID: scope.TenantID.String(), TenantID: tenantID, Persona: tenantP},
+		{ID: scope.AppID.String(), TenantID: tenantID, Persona: appP},
+	} {
+		if _, err := client.Groups().Create(ctx, g); err != nil && !errors.Is(err, iam.ErrGroupConflict) {
+			return fmt.Errorf("provision %s group %s: %w", g.Persona, g.ID, err)
+		}
+	}
+	return nil
+}
+
+// riverSchema is the host fleet's schema, which AuthKit and host jobs share.
 func riverSchema(cfg Config) string {
 	if schema := strings.TrimSpace(cfg.RiverSchema); schema != "" {
 		return schema
@@ -137,48 +188,54 @@ func riverSchema(cfg Config) string {
 	return "public"
 }
 
-// authKeys keeps dev signing and TOTP keys under path so sessions and
-// authenticator apps survive restarts; an empty path keeps both in memory.
-func authKeys(path string) (authkit.KeysConfig, []byte, error) {
-	keys := authkit.KeysConfig{AllowEphemeralDevKeys: true}
+var (
+	ephemeralKeyOnce sync.Once
+	ephemeralKey     keys.Static
+	ephemeralKeyErr  error
+)
+
+// authKeySource returns a watched key directory when path has keys.json, nil
+// (AuthKit's loopback development key directory) when path is non-empty without
+// a pre-seeded keys.json, or an in-memory RSA + TOTP key pair when path is empty.
+func authKeySource(path string) (keys.Source, *keys.FileSource, error) {
 	if path == "" {
-		key := make([]byte, 32)
-		_, err := rand.Read(key)
-		return keys, key, err
-	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return keys, nil, err
-	}
-	keys.Path = path
-	file := filepath.Join(path, "totp.key")
-	if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			return keys, nil, err
+		ephemeralKeyOnce.Do(func() {
+			priv, err := rsa.GenerateKey(rand.Reader, 2048)
+			if err != nil {
+				ephemeralKeyErr = err
+				return
+			}
+			signer, err := keys.SignerFromKey("demo-ephemeral", "", priv)
+			if err != nil {
+				ephemeralKeyErr = err
+				return
+			}
+			totp := make([]byte, 32)
+			if _, err := rand.Read(totp); err != nil {
+				ephemeralKeyErr = err
+				return
+			}
+			ephemeralKey = keys.Static{Signing: []keys.Signer{signer}, TOTP: totp}
+		})
+		if ephemeralKeyErr != nil {
+			return nil, nil, ephemeralKeyErr
 		}
-		if err := os.WriteFile(file, []byte(hex.EncodeToString(key)), 0o600); err != nil {
-			return keys, nil, err
-		}
-	} else if err != nil {
-		return keys, nil, err
+		return ephemeralKey, nil, nil
 	}
-	return keys, nil, nil
+	if _, err := os.Stat(filepath.Join(path, "keys.json")); err == nil {
+		src, err := keys.Watch(path, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		return src, src, nil
+	}
+	return nil, nil, nil
 }
-
-// logEmail is the demo's outbox: sandbox mail goes to the server log.
-type logEmail struct{}
-
-func (logEmail) Send(_ context.Context, msg iam.EmailMessage) error {
-	log.Printf("[outbox] to=%s kind=%s purpose=%s code=%s link=%s", msg.To, msg.Kind, msg.Purpose, msg.Code, msg.Link)
-	return nil
-}
-
-func (logEmail) CheckHealth(context.Context) error { return nil }
 
 // Billing reads current contacts through AuthKit's directory. Account deletion
 // stops renewals through the host event reader, whose cursor advances only on success.
 func (a *appAuth) onEvent(ctx context.Context, event iam.Event) error {
-	if event.Kind == iam.EventUserDeleted {
+	if event.Type == iam.EventUserDeleted {
 		return a.cancelDeletedAccountBilling(ctx, event.UserID)
 	}
 	return nil
@@ -194,29 +251,22 @@ func (a *appAuth) cancelDeletedAccountBilling(ctx context.Context, userID string
 	if err != nil {
 		return err
 	}
-	params := billing.SubscriptionListParams{CustomerID: customer, PageRequest: billing.PageRequest{Limit: 100}}
-	for {
-		page, err := a.billing.client.ListSubscriptions(ctx, params)
+	for sub, err := range a.billing.client.Subscriptions().List(ctx, billing.SubscriptionListParams{CustomerID: customer}) {
 		if err != nil {
 			return err
 		}
-		for _, sub := range page.Items {
-			if sub.CancelScheduled || sub.CanceledAt != nil || sub.Status == billing.SubscriptionCanceled {
-				continue
-			}
-			if _, err := a.billing.client.CancelSubscription(ctx, sub.ID, billing.CancelSubscriptionParams{Reason: "account deleted", AccountDeletion: true}); err != nil {
-				return err
-			}
+		if sub.CancelScheduled || sub.CanceledAt != nil || sub.Status == billing.SubscriptionEnded {
+			continue
 		}
-		if page.Next == "" {
-			return nil
+		if _, err := a.billing.client.Subscriptions().Cancel(ctx, sub.ID, billing.CancelSubscriptionParams{Reason: "account deleted", AccountDeletion: true}); err != nil {
+			return err
 		}
-		params.Cursor = page.Next
 	}
+	return nil
 }
 
-// A purge also anonymizes the account in ContentKit; an error fails the
-// callback, so AuthKit retries until every plane is erased.
+// A purge also anonymizes the account in ContentKit and erases User Intelligence
+// records; an error fails the callback, so AuthKit retries until every plane is erased.
 func (a *appAuth) purgeDeletedAccount(ctx context.Context, deletion iam.UserDeletion) error {
 	if err := a.cancelDeletedAccountBilling(ctx, deletion.UserID); err != nil {
 		return err
@@ -224,7 +274,13 @@ func (a *appAuth) purgeDeletedAccount(ctx context.Context, deletion iam.UserDele
 	if a.content == nil {
 		return errors.New("content lifecycle has not been composed")
 	}
-	return a.content.AnonymizeAccount(ctx, deletion.UserID)
+	if err := a.content.AnonymizeAccount(ctx, deletion.UserID); err != nil {
+		return err
+	}
+	if a.crm == nil {
+		return errors.New("notification lifecycle has not been composed")
+	}
+	return a.crm.EraseUser(ctx, deletion.UserID)
 }
 
 // grantAdmin is only called by the explicit, one-off admin:grant command.
@@ -234,7 +290,7 @@ func (a *appAuth) grantAdmin(ctx context.Context, userID string) error {
 	if userID == "" {
 		return errors.New("a registered user ID is required")
 	}
-	_, err := a.client.SetGroupRole(ctx, iam.SystemIdentity(), iam.RootGroup(), iam.UserSubject(userID), adminRole)
+	_, err := a.client.Groups().SetRole(ctx, iam.SystemIdentity(), iam.RootGroup(), iam.UserSubject(userID), adminRole)
 	if errors.Is(err, iam.ErrUserNotFound) {
 		return errors.New("admin user does not exist; register the user first")
 	}
@@ -248,58 +304,12 @@ func (a *appAuth) revokeAdmin(ctx context.Context, userID string) error {
 	if userID == "" {
 		return errors.New("a registered user ID is required")
 	}
-	return a.client.RemoveGroupMember(ctx, iam.SystemIdentity(), iam.RootGroup(), iam.UserSubject(userID))
-}
-
-// can reports a user's permission in a group, checked live (bans, deletion
-// and role changes apply at once).
-func (a *appAuth) can(ctx context.Context, user string, group iam.GroupRef, perm iam.Perm) (bool, error) {
-	if user == "" {
-		return false, nil
-	}
-	return a.client.Can(ctx, iam.UserIdentity(user), group, perm)
-}
-
-// effective reads a live user's grants on each channel, their root grants
-// included, in one call (a banned or deleted account has none).
-func (a *appAuth) effective(ctx context.Context, user string, channels []string) (map[string][]iam.Perm, error) {
-	out := map[string][]iam.Perm{}
-	if user == "" || len(channels) == 0 {
-		return out, nil
-	}
-	refs := []iam.GroupRef{iam.RootGroup()}
-	for _, id := range channels {
-		refs = append(refs, iam.GroupByID(id))
-	}
-	perms, err := a.client.EffectivePermissions(ctx, iam.UserIdentity(user), refs)
-	if err != nil {
-		return nil, err
-	}
-	var root []iam.Perm
-	for id, grants := range perms {
-		if !slices.Contains(channels, id) {
-			root = grants // the only other group asked for
-		}
-	}
-	for _, id := range channels {
-		if grants := append(slices.Clone(perms[id]), root...); len(grants) > 0 {
-			out[id] = grants
-		}
-	}
-	return out, nil
-}
-
-func (a *appAuth) user(ctx context.Context, id string) (iam.User, error) {
-	user, err := a.client.User(ctx, iam.UserByID(id))
-	if err != nil {
-		return iam.User{}, fmt.Errorf("read account %s: %w", id, err)
-	}
-	return user, nil
+	return a.client.Groups().RemoveMember(ctx, iam.SystemIdentity(), iam.RootGroup(), iam.UserSubject(userID))
 }
 
 // live reports an account that holds authority: not deleted, not banned.
 func (a *appAuth) live(ctx context.Context, user string) (bool, error) {
-	users, err := a.client.Users(ctx, []string{user})
+	users, err := a.client.Users().GetMany(ctx, []string{user})
 	if err != nil {
 		return false, err
 	}

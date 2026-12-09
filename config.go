@@ -3,18 +3,23 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/url"
+	"os"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/joho/godotenv"
 	"github.com/knadh/koanf/providers/env/v2"
 	"github.com/knadh/koanf/v2"
 	"github.com/open-rails/authkit/iam"
+	"github.com/open-rails/contentkit"
+	ckauthkit "github.com/open-rails/contentkit/adapters/authkit"
 	"github.com/open-rails/contentkit/media"
 	mediaS3 "github.com/open-rails/contentkit/media/s3"
-	"github.com/open-rails/openrails"
+	"github.com/open-rails/openrails/billing"
+	"github.com/open-rails/openrails/billing/ops"
+	"github.com/open-rails/openrails/embedded"
 )
 
 type Config struct {
@@ -24,23 +29,21 @@ type Config struct {
 	// AuthTenantSlug is the tenant's AuthKit name (AUTH_TENANT_SLUG, default onlydemo).
 	AuthTenantSlug string
 	AuthIssuer     string
-	AuthAudience   string
 	AuthKeysPath   string
 	PublicURL      string
-	// ReturnOrigins are the exact origins checkout and billing-portal return
-	// URLs may name: PUBLIC_URL plus RETURN_ORIGINS.
-	ReturnOrigins []string
-	AuthSchema    string
-	BillingSchema string
-	RiverSchema   string
+	AuthSchema     string
+	BillingSchema  string
+	RiverSchema    string
+	CRMSchema      string
 	// Merchant is the seller and its PSPs, from merchant.yaml (MERCHANT_FILE).
-	Merchant openrails.MerchantDeclaration
+	Merchant billing.MerchantDocument
 	// ProviderWriteMode can hold external payment writes during local content work.
-	ProviderWriteMode string
+	ProviderWriteMode ops.ProviderWrites
 	// TrustedCountryHeader names the edge header carrying the buyer's country
 	// (e.g. CF-IPCountry). Unset: the header is never trusted.
 	TrustedCountryHeader string
 	ContentSchema        string
+	ContentScope         contentkit.Scope
 	Media                mediaConfig
 }
 
@@ -59,10 +62,10 @@ func loadConfig() (Config, error) {
 				return strings.ToLower(key), value
 			case "DATABASE_URL":
 				return strings.ToLower(strings.ReplaceAll(key, "_", ".")), value
-			case "AUTH_TENANT_ID", "AUTH_TENANT_SLUG", "AUTH_ISSUER", "AUTH_AUDIENCE", "AUTH_KEYS_PATH", "AUTH_SCHEMA", "PUBLIC_URL", "BILLING_SCHEMA", "RIVER_SCHEMA":
+			case "AUTH_TENANT_ID", "AUTH_TENANT_SLUG", "AUTH_ISSUER", "AUTH_KEYS_PATH", "AUTH_SCHEMA", "PUBLIC_URL", "BILLING_SCHEMA", "RIVER_SCHEMA", "CRM_SCHEMA":
 				return strings.ToLower(strings.ReplaceAll(key, "_", ".")), value
 			default:
-				if key == "CONTENT_SCHEMA" || key == "MERCHANT_FILE" || key == "PROVIDER_WRITE_MODE" || key == "TRUSTED_COUNTRY_HEADER" || key == "RETURN_ORIGINS" || strings.HasPrefix(key, "MEDIA_") {
+				if key == "CONTENT_SCHEMA" || key == "CONTENT_APP_ID" || key == "MERCHANT_FILE" || key == "PROVIDER_WRITE_MODE" || key == "TRUSTED_COUNTRY_HEADER" || strings.HasPrefix(key, "MEDIA_") {
 					return strings.ToLower(key), value
 				}
 				return "", nil
@@ -86,6 +89,10 @@ func loadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("AUTH_TENANT_ID must be the persisted account tenant UUID: %w", err)
 	}
+	scope, err := ckauthkit.ParseScope(tenantID.String(), strings.TrimSpace(k.String("content_app_id")))
+	if err != nil {
+		return Config{}, fmt.Errorf("CONTENT_APP_ID: %w", err)
+	}
 	tenantSlug := iam.NormalizeTenantSlug(k.String("auth.tenant.slug"))
 	if tenantSlug == "" {
 		tenantSlug = "onlydemo"
@@ -96,11 +103,6 @@ func loadConfig() (Config, error) {
 	authIssuer := k.String("auth.issuer")
 	if authIssuer == "" {
 		authIssuer = "http://localhost:3000"
-	}
-
-	authAudience := k.String("auth.audience")
-	if authAudience == "" {
-		authAudience = "onlydemo"
 	}
 	authKeysPath := k.String("auth.keys.path")
 	if authKeysPath == "" {
@@ -113,55 +115,57 @@ func loadConfig() (Config, error) {
 	if !isOrigin(publicURL) {
 		return Config{}, fmt.Errorf("PUBLIC_URL must be an http(s) origin without a path, credentials, query, or fragment")
 	}
-	returnOrigins, err := parseReturnOrigins(publicURL, k.String("return_origins"))
-	if err != nil {
-		return Config{}, err
-	}
 
 	merchantFile := strings.TrimSpace(k.String("merchant_file"))
 	if merchantFile == "" {
 		merchantFile = "merchant.yaml"
 	}
-	merchant, err := openrails.ReadMerchantFile(merchantFile)
+	rawMerchant, err := os.ReadFile(merchantFile)
 	if err != nil {
 		return Config{}, fmt.Errorf("read %s (copy merchant.example.yaml): %w", merchantFile, err)
+	}
+	merchant, ignored, err := embedded.ParseMerchantDocument(rawMerchant)
+	if err != nil {
+		return Config{}, fmt.Errorf("parse %s: %w", merchantFile, err)
+	}
+	for _, field := range ignored {
+		log.Printf("%s: ignoring field OpenRails does not read: %s", merchantFile, field)
 	}
 	if len(merchant.PSPs) == 0 {
 		return Config{}, fmt.Errorf("%s must declare at least one PSP", merchantFile)
 	}
 	// The demo never moves real money.
 	for key, psp := range merchant.PSPs {
-		if psp.Environment == openrails.EnvironmentLive {
+		if psp.Environment == billing.EnvironmentLive {
 			return Config{}, fmt.Errorf("%s: PSP %s is live; OnlyDemo takes only test or sandbox PSPs", merchantFile, key)
 		}
 	}
-	writeMode := strings.TrimSpace(k.String("provider_write_mode"))
+	writeMode := ops.ProviderWrites(strings.TrimSpace(k.String("provider_write_mode")))
 	if writeMode == "" {
-		writeMode = openrails.ProviderWritesFull
+		writeMode = ops.ProviderWritesFull
 	}
 	switch writeMode {
-	case openrails.ProviderWritesFull, openrails.ProviderWritesLimited, openrails.ProviderWritesReadOnly:
+	case ops.ProviderWritesFull, ops.ProviderWritesLimited, ops.ProviderWritesReadOnly:
 	default:
 		return Config{}, fmt.Errorf("PROVIDER_WRITE_MODE must be full, limited, or readonly")
 	}
 
 	cfg := Config{
-		AuthTenantID:      tenantID,
-		AuthTenantSlug:    tenantSlug,
-		Port:              port,
-		DatabaseURL:       databaseURL,
-		AuthIssuer:        authIssuer,
-		AuthAudience:      authAudience,
-		AuthKeysPath:      authKeysPath,
-		PublicURL:         publicURL,
-		ReturnOrigins:     returnOrigins,
-		AuthSchema:        strings.TrimSpace(k.String("auth.schema")),
-		BillingSchema:     strings.TrimSpace(k.String("billing.schema")),
-		RiverSchema:       strings.TrimSpace(k.String("river.schema")),
-		Merchant:          merchant,
-		ProviderWriteMode: writeMode,
-		ContentSchema:     strings.TrimSpace(k.String("content_schema")),
-
+		AuthTenantID:         tenantID,
+		AuthTenantSlug:       tenantSlug,
+		Port:                 port,
+		DatabaseURL:          databaseURL,
+		AuthIssuer:           authIssuer,
+		AuthKeysPath:         authKeysPath,
+		PublicURL:            publicURL,
+		AuthSchema:           strings.TrimSpace(k.String("auth.schema")),
+		BillingSchema:        strings.TrimSpace(k.String("billing.schema")),
+		RiverSchema:          strings.TrimSpace(k.String("river.schema")),
+		CRMSchema:            strings.TrimSpace(k.String("crm.schema")),
+		Merchant:             merchant,
+		ProviderWriteMode:    writeMode,
+		ContentSchema:        strings.TrimSpace(k.String("content_schema")),
+		ContentScope:         scope,
 		TrustedCountryHeader: strings.TrimSpace(k.String("trusted_country_header")),
 	}
 	if cfg.Media, err = loadMediaConfig(k.String); err != nil {
@@ -178,30 +182,18 @@ func isOrigin(raw string) bool {
 	return err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") && u.User == nil && u.RawQuery == "" && u.Fragment == "" && u.Path == ""
 }
 
-// parseReturnOrigins is PUBLIC_URL plus the comma-separated RETURN_ORIGINS.
-func parseReturnOrigins(publicURL, raw string) ([]string, error) {
-	origins := []string{publicURL}
-	for _, origin := range strings.Split(raw, ",") {
-		origin = strings.TrimRight(strings.TrimSpace(origin), "/")
-		if origin == "" {
-			continue
-		}
-		if !isOrigin(origin) {
-			return nil, fmt.Errorf("RETURN_ORIGINS entry %q must be an http(s) origin without a path", origin)
-		}
-		if !slices.Contains(origins, origin) {
-			origins = append(origins, origin)
-		}
-	}
-	return origins, nil
-}
-
 // Libraries own distinct relation names and can share a schema. Validate
 // identifiers before any initializer runs; never change the host search_path.
 var databaseSchemaPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
 func validateDatabaseSchemas(cfg Config) error {
-	for name, value := range map[string]string{"AUTH_SCHEMA": cfg.AuthSchema, "BILLING_SCHEMA": cfg.BillingSchema, "RIVER_SCHEMA": cfg.RiverSchema, "CONTENT_SCHEMA": cfg.ContentSchema} {
+	for name, value := range map[string]string{
+		"AUTH_SCHEMA":    cfg.AuthSchema,
+		"BILLING_SCHEMA": cfg.BillingSchema,
+		"RIVER_SCHEMA":   cfg.RiverSchema,
+		"CONTENT_SCHEMA": cfg.ContentSchema,
+		"CRM_SCHEMA":     cfg.CRMSchema,
+	} {
 		value = strings.TrimSpace(value)
 		if value != "" && (len(value) > 63 || !databaseSchemaPattern.MatchString(value) || strings.HasPrefix(value, "pg_")) {
 			return fmt.Errorf("%s must be a lowercase PostgreSQL schema identifier (at most 63 bytes, no pg_ prefix)", name)
@@ -215,6 +207,13 @@ func contentSchema(cfg Config) string {
 		return schema
 	}
 	return "contentkit"
+}
+
+func crmSchema(cfg Config) string {
+	if schema := strings.TrimSpace(cfg.CRMSchema); schema != "" {
+		return schema
+	}
+	return "crm"
 }
 
 type mediaConfig struct {
@@ -251,8 +250,13 @@ func loadMediaConfig(get func(string) string) (mediaConfig, error) {
 		TokenKeyPrevious: or("media_token_key_previous", ""),
 	}
 	c.S3PublicEndpoint = or("media_s3_public_endpoint", c.S3Endpoint)
-	for name, v := range map[string]string{"MEDIA_S3_ENDPOINT": c.S3Endpoint, "MEDIA_S3_ACCESS_KEY_ID": c.S3AccessKeyID,
-		"MEDIA_S3_SECRET_ACCESS_KEY": c.S3SecretKey, "MEDIA_URL": c.URL, "MEDIA_TOKEN_KEY": c.TokenKey} {
+	for name, v := range map[string]string{
+		"MEDIA_S3_ENDPOINT":          c.S3Endpoint,
+		"MEDIA_S3_ACCESS_KEY_ID":     c.S3AccessKeyID,
+		"MEDIA_S3_SECRET_ACCESS_KEY": c.S3SecretKey,
+		"MEDIA_URL":                  c.URL,
+		"MEDIA_TOKEN_KEY":            c.TokenKey,
+	} {
 		if v == "" {
 			return c, fmt.Errorf("%s is required", name)
 		}
@@ -262,8 +266,10 @@ func loadMediaConfig(get func(string) string) (mediaConfig, error) {
 
 // openMediaStore opens the bucket and checks it answers.
 func openMediaStore(ctx context.Context, mc mediaConfig) (*mediaS3.Store, error) {
-	store, err := mediaS3.New(mediaS3.Config{Bucket: mc.S3Bucket, Region: mc.S3Region, Endpoint: mc.S3Endpoint, PublicEndpoint: mc.S3PublicEndpoint,
-		AccessKeyID: mc.S3AccessKeyID, SecretAccessKey: mc.S3SecretKey, UsePathStyle: true})
+	store, err := mediaS3.New(mediaS3.Config{
+		Bucket: mc.S3Bucket, Region: mc.S3Region, Endpoint: mc.S3Endpoint, PublicEndpoint: mc.S3PublicEndpoint,
+		AccessKeyID: mc.S3AccessKeyID, SecretAccessKey: mc.S3SecretKey, UsePathStyle: true,
+	})
 	if err != nil {
 		return nil, err
 	}
