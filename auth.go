@@ -31,7 +31,7 @@ var (
 
 	// ContentKit's app and tenant permissions, declared on their personas.
 	appPersona      = rbac.Persona("app")
-	tenantPersona   = rbac.Persona("tenant")
+	tenantPersona   = rbac.Tenant
 	appPerms        = declareAppPerms()
 	tenantAvatars   = tenantPersona.Declare(ckauthkit.TenantPermission(access.AvatarsWrite))[0]
 
