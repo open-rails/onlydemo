@@ -68,14 +68,16 @@ func newBilling(ctx context.Context, cfg Config, pool *pgxpool.Pool, accounts *b
 		_ = engine.Close(ctx)
 		return nil, err
 	}
+	controls := ops.UpdateMerchantControlsParams{
+		CatalogSource: catalog.Value(billing.CatalogSourceDashboard),
+		Reason:        "onlydemo startup configuration",
+	}
 	if cfg.ProviderWriteMode != "" {
-		if _, err := client.Merchant().UpdateControls(ctx, ops.UpdateMerchantControlsParams{
-			Writes: catalog.Value(cfg.ProviderWriteMode),
-			Reason: "onlydemo startup configuration",
-		}); err != nil {
-			_ = engine.Close(ctx)
-			return nil, fmt.Errorf("set OpenRails provider write mode %q: %w", cfg.ProviderWriteMode, err)
-		}
+		controls.Writes = catalog.Value(cfg.ProviderWriteMode)
+	}
+	if _, err := client.Merchant().UpdateControls(ctx, controls); err != nil {
+		_ = engine.Close(ctx)
+		return nil, fmt.Errorf("set OpenRails merchant controls: %w", err)
 	}
 	return &billingService{engine: engine, client: client}, nil
 }

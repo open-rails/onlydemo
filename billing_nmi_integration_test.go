@@ -42,7 +42,10 @@ func TestProviderWritesReadOnly(t *testing.T) {
 	result := buyer.call("POST", "/billing/v1/me/payment-methods", map[string]any{
 		"psp_id":          pspID,
 		"token":           h.nmi.Tokenize(nmimock.Card{Brand: "visa", Last4: "4242"}),
-		"billing_details": map[string]any{"name": "Readonly Buyer"},
+		"billing_details": map[string]any{
+			"name":    "Readonly Buyer",
+			"address": map[string]any{"country": "US", "postal_code": "10001"},
+		},
 	}, "readonly-card", 502)
 	// The released NMI adapter returns its provider-boundary refusal here.
 	refusal, ok := result["error"].(map[string]any)
@@ -80,7 +83,10 @@ func TestNMIBillingEndToEnd(t *testing.T) {
 	saved := buyer.call("POST", "/billing/v1/me/payment-methods", map[string]any{
 		"psp_id":          pspID,
 		"token":           h.nmi.Tokenize(visa),
-		"billing_details": map[string]any{"name": "NMI Buyer"},
+		"billing_details": map[string]any{
+			"name":    "NMI Buyer",
+			"address": map[string]any{"country": "US", "postal_code": "10001"},
+		},
 	}, "save-card", 201)
 	method := saved["id"].(string)
 	buy := func(price, key string) {
