@@ -59,6 +59,8 @@ export interface DiscoveryLocationState {
 
 export type AccessLevelFilter = "all" | "public" | "group" | "ppv";
 
+export type SearchSort = "relevance" | "newest" | "oldest" | "title";
+
 export interface DiscoveryTokenResponse {
   token: string;
   expires_at: string;
@@ -123,48 +125,48 @@ export function buildAccessFilter(access: AccessLevelFilter): Filter | undefined
   }
 }
 
-export type DiscoverySearchOutcome =
-  | { mode: "discovery"; result: SearchResult<DiscoveryPostCard>; hits: RankedItem<DiscoveryPostCard>[] }
-  | { mode: "fallback"; reason: "error" | "empty_unfiltered" };
+export interface DiscoverySearchParams {
+  query: string;
+  access?: AccessLevelFilter;
+  sort?: SearchSort;
+  limit?: number;
+  offset?: number;
+  surface?: string;
+}
+
+export interface DiscoverySearchResult {
+  result: SearchResult<DiscoveryPostCard>;
+  hits: RankedItem<DiscoveryPostCard>[];
+}
 
 export interface DiscoverySearcher {
   search(query: SearchQuery, options?: DiscoveryRequestOptions): Promise<SearchResult<DiscoveryPostCard>>;
 }
 
 /**
- * Executes a direct User Intelligence discovery search and reports whether the
- * caller should render returned `hit.card`s directly or fall back seamlessly to
- * ContentKit's `<SearchResults>`.
+ * Executes a direct User Intelligence discovery search and returns the typed
+ * result metadata (`total`, `has_more`, `request_id`) alongside displayable
+ * public cards.
  */
-export async function runDiscoverySearchWithFallback(
+export async function runDiscoverySearch(
   client: DiscoverySearcher,
-  query: string,
-  access: AccessLevelFilter,
+  params: DiscoverySearchParams,
   signal?: AbortSignal,
-): Promise<DiscoverySearchOutcome> {
-  const trimmed = query.trim();
-  if (!trimmed) {
-    return { mode: "fallback", reason: "empty_unfiltered" };
-  }
-  try {
-    const result = await client.search(
-      {
-        query: trimmed,
-        surface: "search",
-        filter: buildAccessFilter(access),
-        limit: 24,
-      },
-      { signal },
-    );
-    const hits = result.items.filter((item) => Boolean(item.card?.id && item.card?.title));
-    if (hits.length === 0 && access === "all") {
-      return { mode: "fallback", reason: "empty_unfiltered" };
-    }
-    return { mode: "discovery", result, hits };
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    return { mode: "fallback", reason: "error" };
-  }
+): Promise<DiscoverySearchResult> {
+  const trimmed = params.query.trim();
+  const result = await client.search(
+    {
+      query: trimmed || undefined,
+      surface: params.surface ?? "search",
+      sort: params.sort ?? "relevance",
+      filter: buildAccessFilter(params.access ?? "all"),
+      limit: params.limit ?? 24,
+      offset: params.offset ?? 0,
+    },
+    { signal },
+  );
+  const hits = result.items.filter((item) => Boolean(item.card?.id && item.card?.title));
+  return { result, hits };
 }
 
 export function discoveryLinkState(attribution?: DiscoveryAttribution): DiscoveryLocationState | undefined {

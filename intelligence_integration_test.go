@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/open-rails/authkit/iam"
 	hnotify "github.com/open-rails/helpers/notify"
+	"github.com/open-rails/user-intelligence/activity"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	uiclient "github.com/open-rails/user-intelligence/client"
@@ -22,6 +25,7 @@ import (
 	"github.com/open-rails/user-intelligence/profiles"
 	"github.com/open-rails/user-intelligence/querytoken"
 	"github.com/open-rails/user-intelligence/recommend"
+	uiserver "github.com/open-rails/user-intelligence/server"
 )
 
 func TestUserIntelligenceDiscovery(t *testing.T) {
@@ -148,8 +152,8 @@ func TestUserIntelligenceDiscovery(t *testing.T) {
 		t.Fatalf("anonymous content_viewed event was not stitched to fan %s: %+v", fan.id, evPage.Items)
 	}
 
-	// 3. Mint signed uiqt_ query token and exercise /api/v1/intelligence/search
-	//    (exact, typo/fuzzy, facet filter) & /recommend + security enforcement.
+	// 3. Mint asymmetric ML-DSA-65 discovery+jwt query token and exercise
+	//    /api/v1/intelligence/{search,recommend,similar} + security enforcement.
 	tokRes, tokRaw := fan.do("POST", "/api/v1/discovery/token", map[string]any{}, "")
 	if tokRes.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/discovery/token = %d: %s", tokRes.StatusCode, tokRaw)
@@ -165,8 +169,44 @@ func TestUserIntelligenceDiscovery(t *testing.T) {
 	if err := json.Unmarshal(tokRaw, &tokenResp); err != nil {
 		t.Fatalf("decode discovery token response: %v", err)
 	}
-	if !strings.HasPrefix(tokenResp.Token, querytoken.Prefix) || tokenResp.BaseURL != "/api/v1/intelligence" || tokenResp.ExpiresAt == "" {
+	if tokenResp.BaseURL != "/api/v1/intelligence" || tokenResp.ExpiresAt == "" {
 		t.Fatalf("unexpected discovery token response: %+v", tokenResp)
+	}
+	parts := strings.Split(tokenResp.Token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		t.Fatalf("expected 3-part asymmetric JWS token, got %q", tokenResp.Token)
+	}
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		t.Fatalf("decode JWS header: %v", err)
+	}
+	var tokHeader struct {
+		Alg string `json:"alg"`
+		KID string `json:"kid"`
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(hdrBytes, &tokHeader); err != nil {
+		t.Fatalf("unmarshal JWS header: %v", err)
+	}
+	if tokHeader.Typ != querytoken.TokenType || tokHeader.Alg != "ML-DSA-65" || tokHeader.KID == "" {
+		t.Fatalf("discovery token header = %+v, want typ=%q alg=ML-DSA-65 non-empty kid", tokHeader, querytoken.TokenType)
+	}
+	payBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode JWS payload: %v", err)
+	}
+	var tokPayload struct {
+		Iss    string `json:"iss"`
+		Aud    string `json:"aud"`
+		Scope  string `json:"scope"`
+		System string `json:"system"`
+		Sub    string `json:"sub"`
+	}
+	if err := json.Unmarshal(payBytes, &tokPayload); err != nil {
+		t.Fatalf("unmarshal JWS payload: %v", err)
+	}
+	if tokPayload.Aud != querytoken.Audience || tokPayload.System != catalogSystem || tokPayload.Scope != h.srv.ui.scope || tokPayload.Sub != fan.id || tokPayload.Iss != h.cfg.AuthIssuer {
+		t.Fatalf("discovery token payload = %+v, want aud=%q system=%q scope=%q sub=%q iss=%q", tokPayload, querytoken.Audience, catalogSystem, h.srv.ui.scope, fan.id, h.cfg.AuthIssuer)
 	}
 
 	callDiscovery := func(token, endpoint string, body any) (*http.Response, []byte) {
@@ -206,6 +246,59 @@ func TestUserIntelligenceDiscovery(t *testing.T) {
 	}
 	if searchRes.Items[0].Card["title"] != "Five knife skills everyone needs" {
 		t.Fatalf("search hit missing card payload: %+v", searchRes.Items[0])
+	}
+
+	// Sort (newest and title) + pagination (offset, total, has_more) across the 4 live posts.
+	res, raw = callDiscovery(tokenResp.Token, "/search", map[string]any{"sort": recommend.SortNewest, "limit": 10})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /intelligence/search sort=newest = %d: %s", res.StatusCode, raw)
+	}
+	var newestRes recommend.SearchResult
+	if err := json.Unmarshal(raw, &newestRes); err != nil {
+		t.Fatal(err)
+	}
+	if newestRes.Total != 4 || newestRes.HasMore || len(newestRes.Items) != 4 {
+		t.Fatalf("sort=newest result = total:%d has_more:%v len:%d, want total:4 has_more:false len:4", newestRes.Total, newestRes.HasMore, len(newestRes.Items))
+	}
+
+	res, raw = callDiscovery(tokenResp.Token, "/search", map[string]any{"sort": recommend.SortTitle, "limit": 2, "offset": 0})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /intelligence/search sort=title page 1 = %d: %s", res.StatusCode, raw)
+	}
+	var page1 recommend.SearchResult
+	if err := json.Unmarshal(raw, &page1); err != nil {
+		t.Fatal(err)
+	}
+	if page1.Total != 4 || !page1.HasMore || len(page1.Items) != 2 {
+		t.Fatalf("sort=title page 1 = total:%d has_more:%v len:%d, want total:4 has_more:true len:2", page1.Total, page1.HasMore, len(page1.Items))
+	}
+	res, raw = callDiscovery(tokenResp.Token, "/search", map[string]any{"sort": recommend.SortTitle, "limit": 2, "offset": 2})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /intelligence/search sort=title page 2 = %d: %s", res.StatusCode, raw)
+	}
+	var page2 recommend.SearchResult
+	if err := json.Unmarshal(raw, &page2); err != nil {
+		t.Fatal(err)
+	}
+	if page2.Total != 4 || page2.HasMore || len(page2.Items) != 2 {
+		t.Fatalf("sort=title page 2 = total:%d has_more:%v len:%d, want total:4 has_more:false len:2", page2.Total, page2.HasMore, len(page2.Items))
+	}
+	allSortedTitles := []string{
+		page1.Items[0].Card["title"].(string),
+		page1.Items[1].Card["title"].(string),
+		page2.Items[0].Card["title"].(string),
+		page2.Items[1].Card["title"].(string),
+	}
+	wantTitles := []string{
+		"Five knife skills everyone needs",
+		"Fresh pasta masterclass",
+		"Golden hour studio guide",
+		"My Sunday ragu",
+	}
+	for i := range wantTitles {
+		if allSortedTitles[i] != wantTitles[i] {
+			t.Fatalf("sort=title paginated titles = %v, want %v", allSortedTitles, wantTitles)
+		}
 	}
 
 	// Removed post must not appear in search.
@@ -262,6 +355,28 @@ func TestUserIntelligenceDiscovery(t *testing.T) {
 		}
 	}
 
+	// Similar items endpoint returns related posts excluding the seed item.
+	res, raw = callDiscovery(tokenResp.Token, "/similar", map[string]any{
+		"type":  kindPost,
+		"id":    publicPostID,
+		"limit": 5,
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /intelligence/similar = %d: %s", res.StatusCode, raw)
+	}
+	var simRes recommend.SimilarResult
+	if err := json.Unmarshal(raw, &simRes); err != nil {
+		t.Fatalf("decode similar result: %v", err)
+	}
+	if len(simRes.Items) == 0 {
+		t.Fatalf("expected similar items for %s, got empty result: %+v", publicPostID, simRes)
+	}
+	for _, it := range simRes.Items {
+		if it.ID == publicPostID {
+			t.Fatalf("similar result included seed item %s: %+v", publicPostID, simRes.Items)
+		}
+	}
+
 	// Recommendations return ranked items with public cards.
 	res, raw = callDiscovery(tokenResp.Token, "/recommend", map[string]any{"limit": 10})
 	if res.StatusCode != http.StatusOK {
@@ -299,6 +414,22 @@ func TestUserIntelligenceDiscovery(t *testing.T) {
 		t.Fatalf("tampered query token = %d, want 401", res.StatusCode)
 	}
 
+	// Security: AuthKit access token (typ: at+jwt) signed by the same ML-DSA-65 key is rejected with 401.
+	res, _ = callDiscovery(fan.token, "/search", map[string]any{"query": "knife", "limit": 5})
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("AuthKit access token on discovery endpoint = %d, want 401", res.StatusCode)
+	}
+
+	// Security: spoofed system in request body is rejected with 403.
+	res, _ = callDiscovery(tokenResp.Token, "/search", map[string]any{
+		"query":  "knife",
+		"system": "other-system",
+		"limit":  5,
+	})
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("spoofed system with signed query token = %d, want 403", res.StatusCode)
+	}
+
 	// Security: spoofed user_id in request body is rejected with 403.
 	res, _ = callDiscovery(tokenResp.Token, "/search", map[string]any{
 		"query":   "knife",
@@ -307,6 +438,103 @@ func TestUserIntelligenceDiscovery(t *testing.T) {
 	})
 	if res.StatusCode != http.StatusForbidden {
 		t.Fatalf("spoofed user_id with signed query token = %d, want 403", res.StatusCode)
+	}
+
+	// 3b. Reading state extraction & SaaS GET/DELETE /v1/reading-state API.
+	for _, postID := range []string{publicPostID, lunaPostID} {
+		fan.call("POST", "/api/v1/events", map[string]any{
+			"event": "content_viewed",
+			"subject": map[string]any{
+				"system": catalogSystem,
+				"type":   kindPost,
+				"id":     postID,
+			},
+			"surface": "post",
+		}, "", http.StatusAccepted)
+	}
+	if err := h.srv.ui.engine.ReadingState().Flush(h.ctx); err != nil {
+		t.Fatalf("flush reading_state extractor: %v", err)
+	}
+
+	rsPage, err := h.srv.ui.client.ListReadingState(h.ctx, fan.id, activity.ListReadingStateOptions{Limit: 10})
+	if err != nil {
+		t.Fatalf("embedded ListReadingState: %v", err)
+	}
+	if len(rsPage.Items) != 2 {
+		t.Fatalf("embedded ListReadingState len = %d, want 2: %+v", len(rsPage.Items), rsPage.Items)
+	}
+
+	// Exercise the SaaS HTTP GET/DELETE /v1/reading-state surface directly against the same Postgres store.
+	const rsServiceKey = "uik_demo_reading_state_service_key_0123456789"
+	uiHTTP, err := uiserver.New(uiserver.Config{
+		Keys: []uiserver.APIKey{{
+			Scope:  h.srv.ui.scope,
+			Secret: rsServiceKey,
+			Role:   uiserver.RoleService,
+		}},
+		ReadingStateStore: h.srv.ui.engine.ReadingStateStore(),
+		ReadingState:      h.srv.ui.engine.ReadingState(),
+	})
+	if err != nil {
+		t.Fatalf("uiserver.New for reading_state: %v", err)
+	}
+	rsServer := httptest.NewServer(uiHTTP)
+	defer rsServer.Close()
+
+	rsReq := func(method, path string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(h.ctx, method, rsServer.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+rsServiceKey)
+		req.Header.Set(uiclient.HeaderUserID, fan.id)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, body
+	}
+
+	res, raw = rsReq(http.MethodGet, "/v1/reading-state")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reading-state = %d: %s", res.StatusCode, raw)
+	}
+	var httpRSPage activity.ReadingStatePage
+	if err := json.Unmarshal(raw, &httpRSPage); err != nil {
+		t.Fatalf("decode GET /v1/reading-state: %v", err)
+	}
+	if len(httpRSPage.Items) != 2 {
+		t.Fatalf("GET /v1/reading-state items = %+v, want 2", httpRSPage.Items)
+	}
+
+	res, raw = rsReq(http.MethodDelete, "/v1/reading-state/"+publicPostID)
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/reading-state/%s = %d: %s", publicPostID, res.StatusCode, raw)
+	}
+	res, raw = rsReq(http.MethodGet, "/v1/reading-state")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/reading-state after single delete = %d: %s", res.StatusCode, raw)
+	}
+	httpRSPage = activity.ReadingStatePage{}
+	if err := json.Unmarshal(raw, &httpRSPage); err != nil {
+		t.Fatal(err)
+	}
+	if len(httpRSPage.Items) != 1 || httpRSPage.Items[0].ContentID != lunaPostID {
+		t.Fatalf("GET /v1/reading-state after delete = %+v, want [%s]", httpRSPage.Items, lunaPostID)
+	}
+
+	res, raw = rsReq(http.MethodDelete, "/v1/reading-state")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /v1/reading-state = %d: %s", res.StatusCode, raw)
+	}
+	var clearedResp struct {
+		Deleted int64 `json:"deleted"`
+	}
+	if err := json.Unmarshal(raw, &clearedResp); err != nil || clearedResp.Deleted != 1 {
+		t.Fatalf("DELETE /v1/reading-state response = %s, want deleted=1", raw)
 	}
 
 	// Security: forced_filters (kind_in=["post"] AND language="en") cannot be bypassed.

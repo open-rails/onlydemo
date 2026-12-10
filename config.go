@@ -42,12 +42,11 @@ type Config struct {
 	// TrustedCountryHeader names the edge header carrying the buyer's country
 	// (e.g. CF-IPCountry). Unset: the header is never trusted.
 	TrustedCountryHeader string
-	ContentSchema                   string
-	ContentScope                    contentkit.Scope
-	Media                           mediaConfig
-	UserIntelligenceURL             string
-	UserIntelligenceAPIKey          string
-	UserIntelligenceQuerySigningKey string
+	ContentSchema          string
+	ContentScope           contentkit.Scope
+	Media                  mediaConfig
+	UserIntelligenceURL    string
+	UserIntelligenceAPIKey string
 }
 
 func loadConfig() (Config, error) {
@@ -153,6 +152,9 @@ func loadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("PROVIDER_WRITE_MODE must be full, limited, or readonly")
 	}
 
+	if strings.TrimSpace(k.String("user_intelligence_query_signing_key")) != "" {
+		return Config{}, fmt.Errorf("USER_INTELLIGENCE_QUERY_SIGNING_KEY has been retired: discovery tokens now sign asymmetrically using AuthKit's signing keys (discovery+jwt); remove USER_INTELLIGENCE_QUERY_SIGNING_KEY from your environment")
+	}
 	uiURL := strings.TrimRight(strings.TrimSpace(k.String("user_intelligence_url")), "/")
 	uiAPIKey := strings.TrimSpace(k.String("user_intelligence_api_key"))
 	if (uiURL != "") != (uiAPIKey != "") {
@@ -166,25 +168,24 @@ func loadConfig() (Config, error) {
 	}
 
 	cfg := Config{
-		AuthTenantID:                    tenantID,
-		AuthTenantSlug:                  tenantSlug,
-		Port:                            port,
-		DatabaseURL:                     databaseURL,
-		AuthIssuer:                      authIssuer,
-		AuthKeysPath:                    authKeysPath,
-		PublicURL:                       publicURL,
-		AuthSchema:                      strings.TrimSpace(k.String("auth.schema")),
-		BillingSchema:                   strings.TrimSpace(k.String("billing.schema")),
-		RiverSchema:                     strings.TrimSpace(k.String("river.schema")),
-		CRMSchema:                       strings.TrimSpace(k.String("crm.schema")),
-		Merchant:                        merchant,
-		ProviderWriteMode:               writeMode,
-		ContentSchema:                   strings.TrimSpace(k.String("content_schema")),
-		ContentScope:                    scope,
-		TrustedCountryHeader:            strings.TrimSpace(k.String("trusted_country_header")),
-		UserIntelligenceURL:             uiURL,
-		UserIntelligenceAPIKey:          uiAPIKey,
-		UserIntelligenceQuerySigningKey: strings.TrimSpace(k.String("user_intelligence_query_signing_key")),
+		AuthTenantID:           tenantID,
+		AuthTenantSlug:         tenantSlug,
+		Port:                   port,
+		DatabaseURL:            databaseURL,
+		AuthIssuer:             authIssuer,
+		AuthKeysPath:           authKeysPath,
+		PublicURL:              publicURL,
+		AuthSchema:             strings.TrimSpace(k.String("auth.schema")),
+		BillingSchema:          strings.TrimSpace(k.String("billing.schema")),
+		RiverSchema:            strings.TrimSpace(k.String("river.schema")),
+		CRMSchema:              strings.TrimSpace(k.String("crm.schema")),
+		Merchant:               merchant,
+		ProviderWriteMode:      writeMode,
+		ContentSchema:          strings.TrimSpace(k.String("content_schema")),
+		ContentScope:           scope,
+		TrustedCountryHeader:   strings.TrimSpace(k.String("trusted_country_header")),
+		UserIntelligenceURL:    uiURL,
+		UserIntelligenceAPIKey: uiAPIKey,
 	}
 	if cfg.Media, err = loadMediaConfig(k.String); err != nil {
 		return Config{}, err

@@ -2,26 +2,25 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/netip"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/open-rails/authkit/keys"
 	"github.com/open-rails/authkit/verify"
 	"github.com/open-rails/contentkit"
 	ckcatalog "github.com/open-rails/contentkit/catalog"
-	"github.com/open-rails/contentkit/discovery"
 	"github.com/open-rails/helpers/eventlog"
 	riverkit "github.com/open-rails/helpers/river"
+	uiauthkit "github.com/open-rails/user-intelligence/adapters/authkit"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
 	uiclient "github.com/open-rails/user-intelligence/client"
@@ -42,7 +41,7 @@ type intelligenceService struct {
 	scope     string
 	engine    *uiembedded.Engine
 	client    *uiclient.Client
-	signer    *querytoken.Signer
+	signer    *querytoken.AsymmetricSigner
 	verifier  *querytoken.Verifier
 	remoteURL string
 	discovery http.Handler
@@ -50,19 +49,11 @@ type intelligenceService struct {
 
 // newIntelligence constructs User Intelligence in embedded mode by default
 // (zero extra containers) or connects to a remote User Intelligence server when
-// USER_INTELLIGENCE_URL and USER_INTELLIGENCE_API_KEY are configured.
-func newIntelligence(ctx context.Context, cfg Config, pool *pgxpool.Pool) (*intelligenceService, error) {
+// USER_INTELLIGENCE_URL and USER_INTELLIGENCE_API_KEY are configured. Discovery
+// tokens sign asymmetrically using AuthKit's live keys.Source (ML-DSA-65).
+func newIntelligence(ctx context.Context, cfg Config, pool *pgxpool.Pool, keySource keys.Source) (*intelligenceService, error) {
 	scope := cfg.AuthTenantID.String()
-	secret, err := resolveQuerySigningKey(cfg.UserIntelligenceQuerySigningKey)
-	if err != nil {
-		return nil, fmt.Errorf("query token signing key: %w", err)
-	}
-	key := querytoken.SigningKey{
-		Scope:  scope,
-		Secret: secret,
-		Name:   "onlydemo",
-	}
-	signer, err := querytoken.NewSigner(key)
+	signer, err := uiauthkit.NewQueryTokenSigner(scope, cfg.AuthIssuer, keySource)
 	if err != nil {
 		return nil, fmt.Errorf("query token signer: %w", err)
 	}
@@ -93,7 +84,7 @@ func newIntelligence(ctx context.Context, cfg Config, pool *pgxpool.Pool) (*inte
 	if err != nil {
 		return nil, fmt.Errorf("embedded user-intelligence engine: %w", err)
 	}
-	verifier, err := querytoken.NewVerifier(key)
+	verifier, err := uiauthkit.NewQueryTokenVerifier(scope, cfg.AuthIssuer, keySource)
 	if err != nil {
 		return nil, fmt.Errorf("query token verifier: %w", err)
 	}
@@ -105,22 +96,6 @@ func newIntelligence(ctx context.Context, cfg Config, pool *pgxpool.Pool) (*inte
 		verifier:  verifier,
 		discovery: engine.DiscoveryHandler(verifier),
 	}, nil
-}
-
-func resolveQuerySigningKey(configured string) ([]byte, error) {
-	if configured != "" {
-		raw := []byte(configured)
-		if len(raw) >= querytoken.MinSecretBytes {
-			return raw, nil
-		}
-		sum := sha256.Sum256(raw)
-		return sum[:], nil
-	}
-	secret := make([]byte, querytoken.MinSecretBytes)
-	if _, err := rand.Read(secret); err != nil {
-		return nil, err
-	}
-	return secret, nil
 }
 
 func (u *intelligenceService) isRemote() bool {
@@ -154,8 +129,9 @@ type discoveryTokenRequest struct {
 }
 
 // mintDiscoveryToken serves POST /api/v1/discovery/token behind optional
-// AuthKit verification. It locks actor identity and server-enforced
-// forced_filters inside a short-lived HMAC-SHA256 uiqt_ token.
+// AuthKit verification. It locks actor identity, system, and server-enforced
+// forced_filters inside a short-lived asymmetric discovery+jwt signed by
+// AuthKit's active key (ML-DSA-65).
 func (s *server) mintDiscoveryToken(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	if s.ui == nil || s.ui.signer == nil {
@@ -212,14 +188,20 @@ func (s *server) mintDiscoveryToken(c *gin.Context) {
 
 	now := time.Now().UTC()
 	exp := now.Add(discoveryTokenTTL)
-	tok, err := s.ui.signer.Sign(querytoken.Claims{
-		Scope:            s.ui.scope,
-		UserID:           userID,
-		AnonymousID:      anonID,
-		ForcedFilters:    forcedFilters,
-		AllowedEndpoints: []string{querytoken.EndpointSearch, querytoken.EndpointRecommend, querytoken.EndpointRankings},
-		IssuedAt:         now.Unix(),
-		ExpiresAt:        exp.Unix(),
+	tok, err := s.ui.signer.Sign(c.Request.Context(), querytoken.Claims{
+		Scope:         s.ui.scope,
+		System:        catalogSystem,
+		UserID:        userID,
+		AnonymousID:   anonID,
+		ForcedFilters: forcedFilters,
+		AllowedEndpoints: []string{
+			querytoken.EndpointSearch,
+			querytoken.EndpointRecommend,
+			querytoken.EndpointRankings,
+			querytoken.EndpointSimilar,
+		},
+		IssuedAt:  now.Unix(),
+		ExpiresAt: exp.Unix(),
 	})
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "invalid_request", "message": err.Error()}})
@@ -450,61 +432,57 @@ func (s *server) syncCatalogIncremental(ctx context.Context, reader eventlog.Rea
 }
 
 func (s *server) backfillCatalogPosts(ctx context.Context) error {
-	staff := s.content.Client()
-	offset := 0
+	cursor := ""
 	for {
-		posts, err := staff.GetManageKind(ctx, kindPost, contentkit.GetManageKindQuery{
-			State:  "published",
-			Limit:  catalogSyncBatchSize,
-			Offset: offset,
+		page, err := s.content.ExportCatalogPage(ctx, contentkit.ExportCatalogQuery{
+			After: cursor,
+			Limit: catalogSyncBatchSize,
+			Kinds: []string{kindPost},
 		})
 		if err != nil {
-			return fmt.Errorf("list published posts for backfill: %w", err)
+			return fmt.Errorf("export published posts for backfill: %w", err)
 		}
-		if len(posts) == 0 {
-			return nil
-		}
-		ids := make([]string, 0, len(posts))
-		for _, p := range posts {
-			if p.ID != "" {
-				ids = append(ids, p.ID)
+		if len(page.Items) > 0 {
+			items := make([]catalog.Item, 0, len(page.Items))
+			for _, c := range page.Items {
+				items = append(items, projectPostCatalogItem(c))
+			}
+			res, err := s.ui.client.UpsertCatalogItems(ctx, items...)
+			if err != nil {
+				return fmt.Errorf("upsert backfilled catalog items: %w", err)
+			}
+			if len(res.Rejected) > 0 {
+				return fmt.Errorf("catalog backfill rejected %d item(s): %s", len(res.Rejected), res.Rejected[0].Message)
 			}
 		}
-		if _, err := s.upsertCatalogPostIDs(ctx, ids); err != nil {
-			return err
-		}
-		if len(posts) < catalogSyncBatchSize {
+		if !page.HasMore || page.NextCursor == "" {
 			return nil
 		}
-		offset += len(posts)
+		cursor = page.NextCursor
 	}
 }
 
-// upsertCatalogPostIDs hydrates public cards for ids via an anonymous ContentKit
-// visitor client (so paywalled bodies and private media URLs are never exposed),
-// upserts live cards into User Intelligence, and returns any ids omitted by
-// ContentKit (e.g. unpublished or version-removed posts).
+// upsertCatalogPostIDs hydrates requested posts via ContentKit's ExportCatalogByIDs,
+// projects strictly public, non-sensitive display cards (never reading paywalled
+// bodies or private media URLs), upserts live posts into User Intelligence, and
+// returns any ids that are no longer published and live.
 func (s *server) upsertCatalogPostIDs(ctx context.Context, ids []string) ([]string, error) {
-	visitor := s.content.VisitorClient(netip.MustParseAddr("127.0.0.1"), "")
 	var missing []string
 	for start := 0; start < len(ids); start += catalogSyncBatchSize {
 		end := min(start+catalogSyncBatchSize, len(ids))
 		batch := ids[start:end]
-		page, err := visitor.GetContentCards(ctx, contentkit.GetContentCardsQuery{
-			Kind:            kindPost,
-			Ids:             batch,
-			Mode:            "lock",
-			Language:        "en",
-			DisplayLanguage: "en",
-		})
+		contents, err := s.content.ExportCatalogByIDs(ctx, batch)
 		if err != nil {
-			return nil, fmt.Errorf("hydrate content cards: %w", err)
+			return nil, fmt.Errorf("export catalog posts: %w", err)
 		}
-		found := make(map[string]struct{}, len(page.Contents))
-		items := make([]catalog.Item, 0, len(page.Contents))
-		for _, card := range page.Contents {
-			found[card.ID] = struct{}{}
-			items = append(items, projectPostCatalogItem(card))
+		found := make(map[string]struct{}, len(contents))
+		items := make([]catalog.Item, 0, len(contents))
+		for _, c := range contents {
+			if c.Kind != kindPost || c.State != "published" || !c.Live || c.DeletedAt != nil {
+				continue
+			}
+			found[c.ID] = struct{}{}
+			items = append(items, projectPostCatalogItem(c))
 		}
 		if len(items) > 0 {
 			res, err := s.ui.client.UpsertCatalogItems(ctx, items...)
@@ -527,14 +505,20 @@ func (s *server) upsertCatalogPostIDs(ctx context.Context, ids []string) ([]stri
 // projectPostCatalogItem builds a User Intelligence catalog.Item with generic
 // facets and a strictly public, non-sensitive display card (zero private media
 // URLs or paywalled bodies).
-func projectPostCatalogItem(card discovery.Card) catalog.Item {
-	lang := strings.ToLower(strings.TrimSpace(card.Language))
+func projectPostCatalogItem(c ckcatalog.Content) catalog.Item {
+	lang := strings.ToLower(strings.TrimSpace(c.Language))
 	if lang == "" {
 		lang = "en"
 	}
-	accessLevel := strings.ToLower(strings.TrimSpace(string(card.Access.Level)))
+	accessLevel := strings.ToLower(strings.TrimSpace(string(c.Access.Level)))
 	if accessLevel == "" {
 		accessLevel = "public"
+	}
+	// Never read c.Body for non-public posts: Description is the public teaser,
+	// and Body is only excerpted when the post itself is public.
+	excerpt := strings.TrimSpace(c.Description)
+	if excerpt == "" && accessLevel == "public" {
+		excerpt = publicExcerpt(c.Body, 300)
 	}
 
 	facets := map[string][]string{
@@ -543,79 +527,88 @@ func projectPostCatalogItem(card discovery.Card) catalog.Item {
 		"access_level": {accessLevel},
 	}
 	var creators []string
-	if card.Channel != nil {
-		if id := strings.TrimSpace(card.Channel.ID); id != "" {
+	if c.Channel != nil {
+		if id := strings.TrimSpace(c.Channel.ID); id != "" {
 			facets["channel_id"] = []string{id}
 		}
-		if slug := strings.TrimSpace(card.Channel.Slug); slug != "" {
+		if slug := strings.TrimSpace(c.Channel.Slug); slug != "" {
 			facets["channel_slug"] = []string{slug}
 			creators = []string{slug}
 		}
 	}
 
 	var numericFacets map[string]float64
-	if card.PublishedAt != nil && !card.PublishedAt.IsZero() {
+	if c.PublishedAt != nil && !c.PublishedAt.IsZero() {
 		numericFacets = map[string]float64{
-			"published_at_unix": float64(card.PublishedAt.UTC().Unix()),
+			"published_at_unix": float64(c.PublishedAt.UTC().Unix()),
 		}
 	}
 
 	publicCard := map[string]any{
-		"id":       card.ID,
-		"kind":     card.Kind,
-		"code":     card.Code,
-		"path":     card.Path,
-		"title":    card.Title,
+		"id":       c.ID,
+		"kind":     c.Kind,
+		"code":     c.Code,
+		"path":     c.Path,
+		"title":    c.Title,
 		"language": lang,
 		"access":   map[string]any{"level": accessLevel},
 	}
-	if card.Excerpt != "" {
-		publicCard["excerpt"] = card.Excerpt
+	if excerpt != "" {
+		publicCard["excerpt"] = excerpt
 	}
-	if card.PublishedAt != nil && !card.PublishedAt.IsZero() {
-		publicCard["published_at"] = card.PublishedAt.UTC().Format(time.RFC3339)
+	if c.PublishedAt != nil && !c.PublishedAt.IsZero() {
+		publicCard["published_at"] = c.PublishedAt.UTC().Format(time.RFC3339)
 	}
-	if len(card.Cover) > 0 {
-		if cover, ok := toPublicJSON(card.Cover); ok {
+	if c.Cover != nil && len(c.Cover.Renditions) > 0 {
+		if cover, ok := toPublicJSON(c.Cover.Renditions); ok {
 			publicCard["cover"] = cover
 		}
 	}
-	if card.Channel != nil {
+	if c.Channel != nil {
 		ch := map[string]any{
-			"id":   card.Channel.ID,
-			"slug": card.Channel.Slug,
-			"name": card.Channel.Name,
+			"id":   c.Channel.ID,
+			"slug": c.Channel.Slug,
+			"name": c.Channel.Name,
 		}
-		if card.Channel.Path != "" {
-			ch["path"] = card.Channel.Path
+		if c.Channel.Path != "" {
+			ch["path"] = c.Channel.Path
 		}
-		if card.Channel.Avatar != nil {
-			if avatar, ok := toPublicJSON(card.Channel.Avatar); ok {
+		if c.Channel.Avatar != nil {
+			if avatar, ok := toPublicJSON(c.Channel.Avatar); ok {
 				ch["avatar"] = avatar
 			}
 		}
 		publicCard["channel"] = ch
 	}
 
-	title := strings.TrimSpace(card.Title)
+	title := strings.TrimSpace(c.Title)
 	if title == "" {
-		title = card.ID
+		title = c.ID
 	}
 
 	return catalog.Item{
 		System:        catalogSystem,
 		Type:          kindPost,
-		ID:            card.ID,
+		ID:            c.ID,
 		Title:         title,
-		Description:   card.Excerpt,
+		Description:   excerpt,
 		Creators:      creators,
 		Language:      lang,
 		Facets:        facets,
 		NumericFacets: numericFacets,
 		Card:          publicCard,
-		PublishedAt:   card.PublishedAt,
+		PublishedAt:   c.PublishedAt,
 		Active:        true,
 	}
+}
+
+func publicExcerpt(body string, maxRunes int) string {
+	s := strings.Join(strings.Fields(body), " ")
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return strings.TrimSpace(string(runes[:maxRunes]))
 }
 
 func toPublicJSON(v any) (any, bool) {

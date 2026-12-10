@@ -2,11 +2,18 @@ package main
 
 import (
 	"context"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,6 +86,7 @@ func staffGrants(ps ...access.Permission) []iam.Grant {
 
 type appAuth struct {
 	client      *authkit.Client
+	keySource   keys.Source
 	keyWatch    *keys.FileSource
 	billing     *billingService
 	content     *contentkit.Engine
@@ -103,10 +111,11 @@ func (a *appAuth) Close() {
 // tenant and app authorization groups ContentKit binds to.
 func newAuth(ctx context.Context, config Config, pool *pgxpool.Pool) (*appAuth, error) {
 	a := &appAuth{}
-	keySource, keyWatch, err := authKeySource(config.AuthKeysPath)
+	keySource, keyWatch, err := authKeySource(config.AuthKeysPath, config.AuthIssuer)
 	if err != nil {
 		return nil, err
 	}
+	a.keySource = keySource
 	a.keyWatch = keyWatch
 	groups := append(slices.Clone(iam.DefaultRouteGroups()), iam.RouteInvitations)
 	client, err := authkit.New(ctx, authkit.Config{
@@ -198,18 +207,31 @@ var (
 	ephemeralKeyErr  error
 )
 
-// authKeySource returns a watched key directory when path has keys.json, nil
-// (AuthKit's loopback development key directory) when path is non-empty without
-// a pre-seeded keys.json, or an in-memory RSA + TOTP key pair when path is empty.
-func authKeySource(path string) (keys.Source, *keys.FileSource, error) {
+// authKeySource returns a watched key directory for path (auto-provisioning
+// development ML-DSA-65 + RS256 keys under path for loopback issuers when
+// keys.json is not yet present), or an in-memory ML-DSA-65 + RS256 + TOTP
+// key set when path is empty. Signers()[0] is always ML-DSA-65 so AuthKit
+// access tokens and User Intelligence discovery+jwt tokens sign post-quantum
+// while OIDC RS256 remains available.
+func authKeySource(path, issuer string) (keys.Source, *keys.FileSource, error) {
 	if path == "" {
 		ephemeralKeyOnce.Do(func() {
-			priv, err := rsa.GenerateKey(rand.Reader, 2048)
+			mlPriv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 			if err != nil {
 				ephemeralKeyErr = err
 				return
 			}
-			signer, err := keys.SignerFromKey("demo-ephemeral", "", priv)
+			mlSigner, err := keys.SignerFromKey("demo-ephemeral-mldsa", "ML-DSA-65", mlPriv)
+			if err != nil {
+				ephemeralKeyErr = err
+				return
+			}
+			rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+			if err != nil {
+				ephemeralKeyErr = err
+				return
+			}
+			rsaSigner, err := keys.SignerFromKey("demo-ephemeral-rsa", "RS256", rsaPriv)
 			if err != nil {
 				ephemeralKeyErr = err
 				return
@@ -219,21 +241,117 @@ func authKeySource(path string) (keys.Source, *keys.FileSource, error) {
 				ephemeralKeyErr = err
 				return
 			}
-			ephemeralKey = keys.Static{Signing: []keys.Signer{signer}, TOTP: totp}
+			ephemeralKey = keys.Static{Signing: []keys.Signer{mlSigner, rsaSigner}, TOTP: totp}
 		})
 		if ephemeralKeyErr != nil {
 			return nil, nil, ephemeralKeyErr
 		}
 		return ephemeralKey, nil, nil
 	}
-	if _, err := os.Stat(filepath.Join(path, "keys.json")); err == nil {
-		src, err := keys.Watch(path, nil)
-		if err != nil {
+	if _, err := os.Stat(filepath.Join(path, "keys.json")); errors.Is(err, os.ErrNotExist) && isLoopbackURL(issuer) {
+		if err := ensureLoopbackDevKeys(path); err != nil {
 			return nil, nil, err
 		}
-		return src, src, nil
 	}
-	return nil, nil, nil
+	src, err := keys.Watch(path, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return src, src, nil
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+func ensureLoopbackDevKeys(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create auth key directory %s: %w", dir, err)
+	}
+	keysPath := filepath.Join(dir, "keys.json")
+	if _, err := os.Stat(keysPath); errors.Is(err, os.ErrNotExist) {
+		mlPriv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			return fmt.Errorf("generate development ML-DSA-65 key: %w", err)
+		}
+		mlDER, err := x509.MarshalPKCS8PrivateKey(mlPriv)
+		if err != nil {
+			return fmt.Errorf("encode development ML-DSA-65 key: %w", err)
+		}
+		rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			return fmt.Errorf("generate development RS256 key: %w", err)
+		}
+		rsaDER, err := x509.MarshalPKCS8PrivateKey(rsaPriv)
+		if err != nil {
+			return fmt.Errorf("encode development RS256 key: %w", err)
+		}
+		stamp := time.Now().Unix()
+		doc := map[string]any{
+			"development": true,
+			"signing_keys": []map[string]string{
+				{
+					"kid":             fmt.Sprintf("dev-ml-dsa-65-%d", stamp),
+					"alg":             "ML-DSA-65",
+					"private_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: mlDER})),
+				},
+				{
+					"kid":             fmt.Sprintf("dev-rs256-%d", stamp),
+					"alg":             "RS256",
+					"private_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rsaDER})),
+				},
+			},
+			"verify_keys": []any{},
+		}
+		data, err := json.Marshal(doc)
+		if err != nil {
+			return err
+		}
+		if err := writeKeyFileExclusive(keysPath, data); err != nil {
+			return err
+		}
+	}
+	totpPath := filepath.Join(dir, "totp.key")
+	if _, err := os.Stat(totpPath); errors.Is(err, os.ErrNotExist) {
+		totp := make([]byte, 32)
+		if _, err := rand.Read(totp); err != nil {
+			return err
+		}
+		if err := writeKeyFileExclusive(totpPath, []byte("development:"+base64.StdEncoding.EncodeToString(totp))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeKeyFileExclusive(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("write %s: %w", path, werr)
+	}
+	if cerr != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("close %s: %w", path, cerr)
+	}
+	return nil
 }
 
 // Billing reads current contacts through AuthKit's directory. Account deletion
