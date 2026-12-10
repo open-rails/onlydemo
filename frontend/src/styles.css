@@ -1232,11 +1232,110 @@
   .pay-toast svg {
     color: var(--success);
   }
+  .site-search {
+    position: relative;
+  }
+  .site-search-form {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .site-search-icon {
+    position: absolute;
+    left: 11px;
+    color: var(--muted-foreground);
+    pointer-events: none;
+  }
+  .site-search-input {
+    padding-left: 34px;
+    padding-right: 34px;
+  }
+  .site-search-clear {
+    position: absolute;
+    right: 4px;
+  }
+  .site-search-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--popover);
+    color: var(--popover-foreground);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    box-shadow: 0 12px 32px rgb(0 0 0 / 0.14);
+  }
+  .site-search-item,
+  .site-search-all {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 10px 12px;
+    text-align: left;
+    font-size: 0.875rem;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+  }
+  .site-search-item:hover,
+  .site-search-all:hover {
+    background: var(--accent);
+  }
+  .site-search-item strong {
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .site-search-item small {
+    color: var(--muted-foreground);
+    flex-shrink: 0;
+  }
+  .site-search-all {
+    justify-content: flex-start;
+    border-top: 1px solid var(--border);
+    color: var(--primary);
+    font-weight: 500;
+  }
+  .site-search-status {
+    padding: 10px 12px;
+    font-size: 0.875rem;
+    color: var(--muted-foreground);
+  }
+  .discovery-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 12px 0 16px;
+  }
   .discovery-filters {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin: 12px 0 16px;
+  }
+  .discovery-sort {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .discovery-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
   }
   .discovery-rec-rail {
     margin: 0 0 20px;

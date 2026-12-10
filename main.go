@@ -170,7 +170,7 @@ func compose(ctx context.Context, config Config, pool *pgxpool.Pool, opts billin
 	// Billing closes before the account directory it reads. The earlier closer
 	// already covers an AuthKit construction failure.
 	s.closers = append([]func(){s.auth.Close}, s.closers...)
-	if s.ui, err = newIntelligence(ctx, config, pool); err != nil {
+	if s.ui, err = newIntelligence(ctx, config, pool, s.auth.keySource); err != nil {
 		return nil, fmt.Errorf("initialize user-intelligence: %w", err)
 	}
 	s.closers = append(s.closers, func() { _ = s.ui.Close(context.Background()) })

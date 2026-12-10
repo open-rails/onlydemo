@@ -3,16 +3,27 @@ import { createDiscoveryClient } from "@openrails/user-intelligence-ui/discovery
 import {
   buildAccessFilter,
   discoveryLinkState,
-  runDiscoverySearchWithFallback,
+  runDiscoverySearch,
   type DiscoveryPostCard,
 } from "./intelligence";
 
-function makeFakeQueryToken(expSeconds: number, suffix: string): string {
-  const payload = btoa(JSON.stringify({ scope: "tenant-1", exp: expSeconds }))
+function b64url(obj: unknown): string {
+  return btoa(JSON.stringify(obj))
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/g, "");
-  return `uiqt_${payload}.${suffix}`;
+}
+
+function makeFakeDiscoveryJWT(expSeconds: number, sig: string): string {
+  const header = b64url({ alg: "ML-DSA-65", kid: "demo-ephemeral-mldsa", typ: "discovery+jwt" });
+  const payload = b64url({
+    iss: "http://localhost:3000",
+    aud: "user-intelligence",
+    scope: "tenant-1",
+    system: "contentkit",
+    exp: expSeconds,
+  });
+  return `${header}.${payload}.${sig}`;
 }
 
 const sampleCard: DiscoveryPostCard = {
@@ -32,13 +43,13 @@ const sampleCard: DiscoveryPostCard = {
   },
 };
 
-describe("user-intelligence discovery client and fallback", () => {
-  it("caches signed query tokens and re-mints after invalidateToken()", async () => {
+describe("user-intelligence v0.12.0 discovery client and search", () => {
+  it("caches asymmetric discovery+jwt tokens and re-mints after invalidateToken()", async () => {
     const exp = Math.floor(Date.now() / 1000) + 600;
     const getToken = vi
       .fn<() => Promise<string>>()
-      .mockResolvedValueOnce(makeFakeQueryToken(exp, "sig1"))
-      .mockResolvedValueOnce(makeFakeQueryToken(exp, "sig2"));
+      .mockResolvedValueOnce(makeFakeDiscoveryJWT(exp, "sig1"))
+      .mockResolvedValueOnce(makeFakeDiscoveryJWT(exp, "sig2"));
 
     const calls: { url: string; auth: string | null }[] = [];
     const mockFetch: typeof fetch = vi.fn(async (input, init) => {
@@ -49,6 +60,8 @@ describe("user-intelligence discovery client and fallback", () => {
           request_id: "req_123",
           model: "baseline",
           generated_at: "2026-12-10T10:00:00Z",
+          total: 1,
+          has_more: false,
           items: [
             {
               system: "contentkit",
@@ -70,74 +83,93 @@ describe("user-intelligence discovery client and fallback", () => {
       fetch: mockFetch,
     });
 
-    const first = await client.search<DiscoveryPostCard>({ query: "knife" });
+    const first = await client.search<DiscoveryPostCard>({ query: "knife", sort: "newest", limit: 12, offset: 0 });
     const second = await client.recommend<DiscoveryPostCard>({ limit: 4 });
     expect(first.items[0]?.card?.title).toBe(sampleCard.title);
+    expect(first.total).toBe(1);
+    expect(first.has_more).toBe(false);
     expect(second.items[0]?.id).toBe(sampleCard.id);
     expect(getToken).toHaveBeenCalledTimes(1);
-    expect(calls[0]).toEqual({ url: "/api/v1/intelligence/search", auth: expect.stringContaining("Bearer uiqt_") });
+    expect(calls[0]?.url).toBe("/api/v1/intelligence/search");
+    expect(calls[0]?.auth?.split(".")).toHaveLength(3);
     expect(calls[1]?.auth).toBe(calls[0]?.auth);
 
     client.invalidateToken();
-    await client.recommend<DiscoveryPostCard>({ limit: 4 });
+    await client.similar<DiscoveryPostCard>({ type: "post", id: sampleCard.id, limit: 4 });
     expect(getToken).toHaveBeenCalledTimes(2);
+    expect(calls[2]?.url).toBe("/api/v1/intelligence/similar");
     expect(calls[2]?.auth).not.toBe(calls[0]?.auth);
   });
 
-  it("returns direct discovery cards when search succeeds with hits", async () => {
+  it("forwards sort, pagination, and access facet filter to discovery.search", async () => {
     const client = {
       search: vi.fn(async () => ({
-        request_id: "req_abc",
+        request_id: "req_page2",
         model: "baseline",
         generated_at: "2026-12-10T10:00:00Z",
-        items: [{ system: "contentkit", type: "post", id: sampleCard.id, score: 1, card: sampleCard }],
+        total: 25,
+        has_more: true,
+        items: [
+          { system: "contentkit", type: "post", id: sampleCard.id, score: 1, card: sampleCard },
+          { system: "contentkit", type: "post", id: "missing_card", score: 0.5 },
+        ],
       })),
     };
 
-    const outcome = await runDiscoverySearchWithFallback(client, "knife", "public");
-    expect(outcome.mode).toBe("discovery");
-    if (outcome.mode === "discovery") {
-      expect(outcome.hits).toHaveLength(1);
-      expect(outcome.hits[0]?.card?.id).toBe(sampleCard.id);
-      expect(outcome.result.request_id).toBe("req_abc");
-    }
+    const outcome = await runDiscoverySearch(client, {
+      query: "  knife  ",
+      access: "public",
+      sort: "title",
+      limit: 12,
+      offset: 12,
+    });
+
+    expect(outcome.hits).toHaveLength(1);
+    expect(outcome.hits[0]?.card?.id).toBe(sampleCard.id);
+    expect(outcome.result.total).toBe(25);
+    expect(outcome.result.has_more).toBe(true);
+    expect(outcome.result.request_id).toBe("req_page2");
     expect(client.search).toHaveBeenCalledWith(
-      expect.objectContaining({
+      {
         query: "knife",
         surface: "search",
+        sort: "title",
         filter: { facet_eq: { key: "access_level", value: "public" } },
-      }),
+        limit: 12,
+        offset: 12,
+      },
       { signal: undefined },
     );
   });
 
-  it("falls back transparently to ContentKit when discovery errors or is empty before sync", async () => {
+  it("propagates discovery search errors cleanly without a ContentKit fallback", async () => {
     const failingClient = {
       search: vi.fn(async () => {
         throw new Error("503 service unavailable");
       }),
     };
-    const errorOutcome = await runDiscoverySearchWithFallback(failingClient, "knife", "all");
-    expect(errorOutcome).toEqual({ mode: "fallback", reason: "error" });
 
+    await expect(
+      runDiscoverySearch(failingClient, { query: "knife", access: "all", sort: "relevance" }),
+    ).rejects.toThrow("503 service unavailable");
+  });
+
+  it("returns empty hits cleanly when discovery finds zero matches", async () => {
     const emptyClient = {
       search: vi.fn(async () => ({
         request_id: "req_empty",
         model: "baseline",
         generated_at: "2026-12-10T10:00:00Z",
+        total: 0,
+        has_more: false,
         items: [],
       })),
     };
-    const emptyUnfiltered = await runDiscoverySearchWithFallback(emptyClient, "knife", "all");
-    expect(emptyUnfiltered).toEqual({ mode: "fallback", reason: "empty_unfiltered" });
 
-    // When a facet filter is explicitly applied and discovery succeeds with 0 hits,
-    // keep discovery mode so the user sees the filtered empty state rather than unfiltered fallback.
-    const emptyFiltered = await runDiscoverySearchWithFallback(emptyClient, "knife", "ppv");
-    expect(emptyFiltered.mode).toBe("discovery");
-    if (emptyFiltered.mode === "discovery") {
-      expect(emptyFiltered.hits).toHaveLength(0);
-    }
+    const outcome = await runDiscoverySearch(emptyClient, { query: "nonexistent", access: "ppv", sort: "newest" });
+    expect(outcome.hits).toHaveLength(0);
+    expect(outcome.result.total).toBe(0);
+    expect(outcome.result.has_more).toBe(false);
   });
 
   it("builds facet filters and discovery attribution link state cleanly", () => {

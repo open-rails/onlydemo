@@ -24,11 +24,11 @@ importers:
         specifier: 0.295.0
         version: 0.295.0(@date-fns/tz@1.5.0)(@tanstack/react-query@5.103.2(react@19.3.0))(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react-is@16.13.1)(react@19.3.0)(redux@5.0.1)
       '@openrails/contentkit-ui':
-        specifier: 0.159.0
-        version: 0.159.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: 0.163.0
+        version: 0.163.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@openrails/user-intelligence-ui':
-        specifier: 0.11.0
-        version: 0.11.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: 0.12.0
+        version: 0.12.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@tanstack/react-query':
         specifier: ^5.100.11
         version: 5.103.2(react@19.3.0)
@@ -470,8 +470,8 @@ packages:
       '@tanstack/react-query':
         optional: true
 
-  '@openrails/contentkit-ui@0.159.0':
-    resolution: {integrity: sha512-Lu4Wyd2w+6bskNJwIW53lMVYF1RstoRbo/AAuoX+B7/Lp+CPhuiw33W681Ry7XhgAK34wtOdk3oBbgRjK+B3Bg==}
+  '@openrails/contentkit-ui@0.163.0':
+    resolution: {integrity: sha512-dfo3OuU+uRzOWkoFZfpa8YLbZSHqPGD5+iXKfkS3AiWzz8jnoEn3abRPs9PTPJHIIDS5zogQirl1Shg7K7bSaQ==}
     engines: {node: '>=22.12.0'}
     peerDependencies:
       '@tiptap/core': '>=3.31.4 <4'
@@ -500,8 +500,8 @@ packages:
       react-dom:
         optional: true
 
-  '@openrails/user-intelligence-ui@0.11.0':
-    resolution: {integrity: sha512-ZU1tHJk5U539XtdVL+53nptiRGv93OMaXJDLqVlqCV8ZqLlKPgP70bQq2KL4wogscAkTnGD6gwLqT0RG7DxWXw==}
+  '@openrails/user-intelligence-ui@0.12.0':
+    resolution: {integrity: sha512-VcKBULRaLGaNjX9WulxB1omu/Ll/P26L9ZNAZu0nfKx8vMgmmKIwhKoEZU0cHiI3HdxSejx08lWuk6LzvilWRQ==}
     engines: {node: '>=22.12.0'}
     peerDependencies:
       react: '>=19 <20'
@@ -3242,7 +3242,7 @@ snapshots:
       - react-is
       - redux
 
-  '@openrails/contentkit-ui@0.159.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@openrails/contentkit-ui@0.163.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       '@base-ui/react': 1.8.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@dnd-kit/core': 6.3.1(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -3265,7 +3265,7 @@ snapshots:
       - '@types/react'
       - date-fns
 
-  '@openrails/user-intelligence-ui@0.11.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@openrails/user-intelligence-ui@0.12.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       '@base-ui/react': 1.8.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
     optionalDependencies:
