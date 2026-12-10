@@ -16,6 +16,7 @@ import (
 	hnotify "github.com/open-rails/helpers/notify"
 	"github.com/open-rails/user-intelligence/behavior"
 	"github.com/open-rails/user-intelligence/catalog"
+	uiclient "github.com/open-rails/user-intelligence/client"
 	"github.com/open-rails/user-intelligence/notify"
 	notifypg "github.com/open-rails/user-intelligence/notify/postgres"
 	"github.com/open-rails/user-intelligence/profiles"
@@ -385,8 +386,18 @@ func TestUserIntelligenceDiscovery(t *testing.T) {
 		return errors.Is(err, iam.ErrUserNotFound)
 	})
 
-	if _, err := h.srv.ui.client.GetProfile(h.ctx, fan.id); !errors.Is(err, profiles.ErrNotFound) {
-		t.Fatalf("expected fan profile erased after purge, got err=%v", err)
+	erasedProf, err := h.srv.ui.client.GetProfile(h.ctx, fan.id)
+	if err != nil {
+		t.Fatalf("get erased fan profile tombstone: %v", err)
+	}
+	if erasedProf.ErasedAt == nil || len(erasedProf.Traits) != 0 {
+		t.Fatalf("expected erased fan profile tombstone with empty traits, got %+v", erasedProf)
+	}
+	if _, err := h.srv.ui.client.UpsertProfile(h.ctx, uiclient.ProfileUpsert{
+		UserID: fan.id,
+		Traits: map[string]any{"username": "revived"},
+	}); !errors.Is(err, profiles.ErrErased) {
+		t.Fatalf("expected ErrErased fence on profile upsert after purge, got %v", err)
 	}
 	if afterEvents, err := h.srv.ui.client.ListEvents(h.ctx, behavior.ListEventsOptions{UserID: fan.id, Limit: 20}); err != nil || len(afterEvents.Items) != 0 {
 		t.Fatalf("expected fan behavior events erased after purge, got %+v %v", afterEvents, err)
