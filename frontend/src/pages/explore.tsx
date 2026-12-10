@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import type { Card } from "@openrails/contentkit-ui/client";
 import { ContentGrid, ChannelAvatar, ChannelDirectory, PostCard, RepostButton } from "@openrails/contentkit-ui";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -6,6 +7,7 @@ import { Add01Icon, Image01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "../components/states";
 import { SuggestedCreators } from "../components/cards";
+import { discovery, DiscoveryPostCardView, type DiscoveryPostCard } from "../intelligence";
 import { SiteSearch } from "./search";
 import { useAuth } from "../session";
 import { channelPath, channelsPath, newChannelPath } from "../paths";
@@ -29,6 +31,40 @@ export function Post({ card, owner: showOwner = true }: { card: Card; owner?: bo
         )
       }
     ><RepostButton contentId={card.id} originalChannelId={card.channel?.id} /></PostCard>
+  );
+}
+
+function RecommendedForYou() {
+  const auth = useAuth();
+  const recommendations = useQuery({
+    queryKey: ["ui-discovery-recommend", auth.user?.id ?? "anonymous"],
+    queryFn: ({ signal }) => discovery.recommend<DiscoveryPostCard>({ limit: 4 }, { signal }),
+    retry: false,
+  });
+  const hits = (recommendations.data?.items ?? []).filter((item) => Boolean(item.card?.id && item.card?.title));
+  if (recommendations.isError || hits.length === 0) {
+    return null;
+  }
+  return (
+    <section className="discovery-rec-rail" aria-label="Recommended for you">
+      <div className="suggested-heading">
+        <h2>Recommended for you</h2>
+      </div>
+      <div className="discovery-rec-grid">
+        {hits.map((hit, idx) => (
+          <DiscoveryPostCardView
+            key={`${hit.system}:${hit.type}:${hit.id}`}
+            card={hit.card!}
+            compact
+            attribution={{
+              request_id: recommendations.data?.request_id,
+              position: idx + 1,
+              surface: "home_recommended",
+            }}
+          />
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -61,6 +97,7 @@ export function HomePage() {
         </section>
       )}
       <SuggestedCreators strip />
+      <RecommendedForYou />
       <ContentGrid
         className="feed"
         surface="home"

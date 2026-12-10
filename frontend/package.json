@@ -23,7 +23,7 @@
     "@openrails/auth-ui": "1.67.0",
     "@openrails/billing-ui": "0.295.0",
     "@openrails/contentkit-ui": "0.159.0",
-    "@openrails/user-intelligence-ui": "0.8.0",
+    "@openrails/user-intelligence-ui": "0.11.0",
     "@tanstack/react-query": "^5.100.11",
     "class-variance-authority": "^0.7.1",
     "cn": "0.4.0",

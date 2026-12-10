@@ -11,13 +11,14 @@ import (
 	"github.com/riverqueue/river"
 )
 
-// Compose host contributors (AuthKit + account deletion event reader) before
+// Compose host contributors (AuthKit + account events + catalog sync) before
 // constructing the host-owned River client. OpenRails and ContentKit each run
 // their own River queues in their respective *_river schemas.
-func newJobs(ctx context.Context, pool *pgxpool.Pool, cfg Config, auth *appAuth) (*river.Client[pgx.Tx], error) {
+func newJobs(ctx context.Context, pool *pgxpool.Pool, cfg Config, srv *server) (*river.Client[pgx.Tx], error) {
 	contributions := []riverkit.Contribution{
-		auth.client.RiverJobs(),
-		accountEvents(auth, pool, cfg),
+		srv.auth.client.RiverJobs(),
+		accountEvents(srv.auth, pool, cfg),
+		catalogSync(srv),
 	}
 	return riverkit.New(ctx, pool, &river.Config{Schema: riverSchema(cfg)}, contributions...)
 }

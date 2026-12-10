@@ -27,6 +27,9 @@ func TestSeed(t *testing.T) {
 			t.Fatalf("%v\n%s", err, out.String())
 		}
 	}
+	if err := h.srv.syncCatalogOnce(h.ctx); err != nil {
+		t.Fatalf("sync seeded catalog: %v", err)
+	}
 	creator := newAPIClient(h.base, net.IPv4(127, 0, 3, 1))
 	if err := creator.call(h.ctx, "POST", "/auth/v1/password/login", map[string]any{"identifier": seedCreators[0].username + "@example.test", "password": seedPassword}, nil); err != nil {
 		t.Fatalf("a seeded creator signs in: %v", err)

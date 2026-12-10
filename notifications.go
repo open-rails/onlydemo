@@ -13,13 +13,14 @@ import (
 	"github.com/open-rails/openrails/billing"
 	"github.com/open-rails/openrails/embedded"
 	uiauthkit "github.com/open-rails/user-intelligence/adapters/authkit"
+	uiembedded "github.com/open-rails/user-intelligence/embedded"
 	"github.com/open-rails/user-intelligence/inbox"
 	"github.com/open-rails/user-intelligence/notify"
 )
 
 // newCRM builds the User Intelligence inbox/CRM runtime for OnlyDemo, admitting
 // ContentKit (app-visible) and OpenRails (tenant-visible) as in-process producers.
-func newCRM(cfg Config, pool *pgxpool.Pool, accounts *authkit.Client, merchant billing.MerchantID) (*uiauthkit.CRM, error) {
+func newCRM(cfg Config, pool *pgxpool.Pool, accounts *authkit.Client, merchant billing.MerchantID, engine *uiembedded.Engine) (*uiauthkit.CRM, error) {
 	producers := []inbox.Producer{
 		{
 			Name:       "contentkit",
@@ -42,6 +43,7 @@ func newCRM(cfg Config, pool *pgxpool.Pool, accounts *authkit.Client, merchant b
 		Users:        accounts.Users(),
 		Producers:    producers,
 		DirectPeerIP: true,
+		Engine:       engine,
 	})
 }
 

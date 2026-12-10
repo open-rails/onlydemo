@@ -42,9 +42,12 @@ type Config struct {
 	// TrustedCountryHeader names the edge header carrying the buyer's country
 	// (e.g. CF-IPCountry). Unset: the header is never trusted.
 	TrustedCountryHeader string
-	ContentSchema        string
-	ContentScope         contentkit.Scope
-	Media                mediaConfig
+	ContentSchema                   string
+	ContentScope                    contentkit.Scope
+	Media                           mediaConfig
+	UserIntelligenceURL             string
+	UserIntelligenceAPIKey          string
+	UserIntelligenceQuerySigningKey string
 }
 
 func loadConfig() (Config, error) {
@@ -65,7 +68,7 @@ func loadConfig() (Config, error) {
 			case "AUTH_TENANT_ID", "AUTH_TENANT_SLUG", "AUTH_ISSUER", "AUTH_KEYS_PATH", "AUTH_SCHEMA", "PUBLIC_URL", "BILLING_SCHEMA", "RIVER_SCHEMA", "CRM_SCHEMA":
 				return strings.ToLower(strings.ReplaceAll(key, "_", ".")), value
 			default:
-				if key == "CONTENT_SCHEMA" || key == "CONTENT_APP_ID" || key == "MERCHANT_FILE" || key == "PROVIDER_WRITE_MODE" || key == "TRUSTED_COUNTRY_HEADER" || strings.HasPrefix(key, "MEDIA_") {
+				if key == "CONTENT_SCHEMA" || key == "CONTENT_APP_ID" || key == "MERCHANT_FILE" || key == "PROVIDER_WRITE_MODE" || key == "TRUSTED_COUNTRY_HEADER" || strings.HasPrefix(key, "MEDIA_") || strings.HasPrefix(key, "USER_INTELLIGENCE_") {
 					return strings.ToLower(key), value
 				}
 				return "", nil
@@ -150,23 +153,38 @@ func loadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("PROVIDER_WRITE_MODE must be full, limited, or readonly")
 	}
 
+	uiURL := strings.TrimRight(strings.TrimSpace(k.String("user_intelligence_url")), "/")
+	uiAPIKey := strings.TrimSpace(k.String("user_intelligence_api_key"))
+	if (uiURL != "") != (uiAPIKey != "") {
+		return Config{}, fmt.Errorf("USER_INTELLIGENCE_URL and USER_INTELLIGENCE_API_KEY must be set together")
+	}
+	if uiURL != "" {
+		parsed, err := url.Parse(uiURL)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return Config{}, fmt.Errorf("USER_INTELLIGENCE_URL must be an http(s) base URL without query or fragment")
+		}
+	}
+
 	cfg := Config{
-		AuthTenantID:         tenantID,
-		AuthTenantSlug:       tenantSlug,
-		Port:                 port,
-		DatabaseURL:          databaseURL,
-		AuthIssuer:           authIssuer,
-		AuthKeysPath:         authKeysPath,
-		PublicURL:            publicURL,
-		AuthSchema:           strings.TrimSpace(k.String("auth.schema")),
-		BillingSchema:        strings.TrimSpace(k.String("billing.schema")),
-		RiverSchema:          strings.TrimSpace(k.String("river.schema")),
-		CRMSchema:            strings.TrimSpace(k.String("crm.schema")),
-		Merchant:             merchant,
-		ProviderWriteMode:    writeMode,
-		ContentSchema:        strings.TrimSpace(k.String("content_schema")),
-		ContentScope:         scope,
-		TrustedCountryHeader: strings.TrimSpace(k.String("trusted_country_header")),
+		AuthTenantID:                    tenantID,
+		AuthTenantSlug:                  tenantSlug,
+		Port:                            port,
+		DatabaseURL:                     databaseURL,
+		AuthIssuer:                      authIssuer,
+		AuthKeysPath:                    authKeysPath,
+		PublicURL:                       publicURL,
+		AuthSchema:                      strings.TrimSpace(k.String("auth.schema")),
+		BillingSchema:                   strings.TrimSpace(k.String("billing.schema")),
+		RiverSchema:                     strings.TrimSpace(k.String("river.schema")),
+		CRMSchema:                       strings.TrimSpace(k.String("crm.schema")),
+		Merchant:                        merchant,
+		ProviderWriteMode:               writeMode,
+		ContentSchema:                   strings.TrimSpace(k.String("content_schema")),
+		ContentScope:                    scope,
+		TrustedCountryHeader:            strings.TrimSpace(k.String("trusted_country_header")),
+		UserIntelligenceURL:             uiURL,
+		UserIntelligenceAPIKey:          uiAPIKey,
+		UserIntelligenceQuerySigningKey: strings.TrimSpace(k.String("user_intelligence_query_signing_key")),
 	}
 	if cfg.Media, err = loadMediaConfig(k.String); err != nil {
 		return Config{}, err

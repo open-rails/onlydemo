@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/dialog";
 import { auth } from "./api";
 import { BillingHost } from "./billing";
+import { IntelligenceSync } from "./intelligence";
 import { registerSignIn, SignInContext, type SignInMode } from "./session";
 
 // AuthKit here soft-deletes: accounts are restorable for 30 days.
@@ -47,6 +48,7 @@ export function AuthHost({ children }: { children: ReactNode }) {
       onUserChange={() => void queryClient.resetQueries()}
     >
       <AuthUiProvider appearance={{ theme: "inherit" }} messages={messages}>
+        <IntelligenceSync />
         <StepUpProvider>
           <SignInHost>
             <BillingHost>{children}</BillingHost>

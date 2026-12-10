@@ -129,15 +129,18 @@ func serve(ctx context.Context) error {
 
 // server is the composed application: libraries, background jobs and HTTP.
 type server struct {
-	scope    contentkit.Scope
-	auth     *appAuth
-	billing  *billingService
-	content  *contentkit.Engine
-	crm      *uiauthkit.CRM
-	ckRoutes http.Handler
-	jobs     *river.Client[pgx.Tx]
-	router   *gin.Engine
-	closers  []func()
+	pool        *pgxpool.Pool
+	riverSchema string
+	scope       contentkit.Scope
+	auth        *appAuth
+	billing     *billingService
+	content     *contentkit.Engine
+	ui          *intelligenceService
+	crm         *uiauthkit.CRM
+	ckRoutes    http.Handler
+	jobs        *river.Client[pgx.Tx]
+	router      *gin.Engine
+	closers     []func()
 }
 
 // Close stops jobs before the services they use.
@@ -150,7 +153,7 @@ func (s *server) Close() {
 // compose builds the libraries, each migrating its schema in New, and the
 // app's services over them.
 func compose(ctx context.Context, config Config, pool *pgxpool.Pool, opts billingOptions) (_ *server, err error) {
-	s := &server{scope: config.ContentScope}
+	s := &server{pool: pool, riverSchema: riverSchema(config), scope: config.ContentScope}
 	defer func() {
 		if err != nil {
 			s.Close()
@@ -167,10 +170,17 @@ func compose(ctx context.Context, config Config, pool *pgxpool.Pool, opts billin
 	// Billing closes before the account directory it reads. The earlier closer
 	// already covers an AuthKit construction failure.
 	s.closers = append([]func(){s.auth.Close}, s.closers...)
-	if s.crm, err = newCRM(config, pool, s.auth.client, s.billing.client.MerchantID()); err != nil {
+	if s.ui, err = newIntelligence(ctx, config, pool); err != nil {
+		return nil, fmt.Errorf("initialize user-intelligence: %w", err)
+	}
+	s.closers = append(s.closers, func() { _ = s.ui.Close(context.Background()) })
+	if s.crm, err = newCRM(config, pool, s.auth.client, s.billing.client.MerchantID(), s.ui.engine); err != nil {
 		return nil, fmt.Errorf("initialize user-intelligence inbox: %w", err)
 	}
 	s.auth.crm = s.crm
+	s.auth.ui = s.ui.client
+	s.auth.uiRemote = s.ui.isRemote()
+	s.auth.profileSync = uiauthkit.AccountEventHandler(s.auth.client.Users(), s.ui.client)
 	if err = accounts.bind(s.auth.client, s.crm, s.billing.client.MerchantID(), config.AuthIssuer); err != nil {
 		return nil, fmt.Errorf("bind billing accounts: %w", err)
 	}
@@ -198,7 +208,7 @@ func startServer(ctx context.Context, config Config, pool *pgxpool.Pool, opts bi
 			s.Close()
 		}
 	}()
-	if s.jobs, err = newJobs(ctx, pool, config, s.auth); err != nil {
+	if s.jobs, err = newJobs(ctx, pool, config, s); err != nil {
 		return nil, fmt.Errorf("compose application jobs: %w", err)
 	}
 	s.closers = append(s.closers, func() {
@@ -220,6 +230,9 @@ func startServer(ctx context.Context, config Config, pool *pgxpool.Pool, opts bi
 	}
 	if err = s.billing.requireReady(ctx); err != nil {
 		return nil, err
+	}
+	if err = s.ui.Start(ctx); err != nil {
+		return nil, fmt.Errorf("start user-intelligence: %w", err)
 	}
 	if err = s.jobs.Start(ctx); err != nil {
 		return nil, fmt.Errorf("start application jobs: %w", err)
@@ -258,9 +271,9 @@ func newApp(pool *pgxpool.Pool, s *server, cfg Config) (*gin.Engine, error) {
 	r.GET("/api/v1/config", publicConfiguration(cfg.TrustedCountryHeader, cfg.ContentScope.AppID.String()))
 	s.mountCommerce(r)
 
-	// User Intelligence inbox routes behind optional AuthKit verification (inbox
-	// itself enforces user sign-in and returns 401 when unauthenticated).
+	// User Intelligence inbox, behavior, and discovery routes.
 	inboxHandler := gin.WrapH(http.StripPrefix("/api/v1", s.crm.Handler()))
+	behaviorHandler := gin.WrapH(http.StripPrefix("/api/v1", s.crm.BehaviorHandler()))
 	optionalAuth := authkitgin.Optional(s.auth.client)
 	r.GET("/api/v1/me/notifications", optionalAuth, inboxHandler)
 	r.GET("/api/v1/me/notifications/:id", optionalAuth, inboxHandler)
@@ -269,6 +282,12 @@ func newApp(pool *pgxpool.Pool, s *server, cfg Config) (*gin.Engine, error) {
 	r.PUT("/api/v1/me/notifications/:id/dismiss", optionalAuth, inboxHandler)
 	r.DELETE("/api/v1/me/notifications/:id/dismiss", optionalAuth, inboxHandler)
 	r.POST("/api/v1/me/feedback", optionalAuth, inboxHandler)
+	r.POST("/api/v1/events", optionalAuth, behaviorHandler)
+	r.POST("/api/v1/identify", optionalAuth, behaviorHandler)
+	r.POST("/api/v1/discovery/token", optionalAuth, s.mintDiscoveryToken)
+	if s.ui != nil && s.ui.discovery != nil {
+		r.Any("/api/v1/intelligence/*path", gin.WrapH(http.StripPrefix("/api/v1/intelligence", s.ui.discovery)))
+	}
 
 	// ContentKit authenticates its own requests through AuthKit.
 	r.Any(contentkitPrefix+"/v1/*path", gin.WrapH(s.ckRoutes))

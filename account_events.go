@@ -30,22 +30,26 @@ type accountEventWorker struct {
 func (w *accountEventWorker) Work(ctx context.Context, _ *river.Job[accountEventArgs]) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	tx, err := w.pool.Begin(ctx)
+	return syncAccountEventsOnce(ctx, w.pool, w.schema, w.auth)
+}
+
+func syncAccountEventsOnce(ctx context.Context, pool *pgxpool.Pool, schema string, auth *appAuth) error {
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	table := pgx.Identifier{w.schema, "onlydemo_auth_cursor"}.Sanitize()
+	table := pgx.Identifier{schema, "onlydemo_auth_cursor"}.Sanitize()
 	var cursor string
 	if err = tx.QueryRow(ctx, "SELECT cursor FROM "+table+" WHERE name='account-deletion' FOR UPDATE").Scan(&cursor); err != nil {
 		return err
 	}
-	page, err := w.auth.client.Events().List(ctx, iam.EventQuery{After: cursor, Limit: 100})
+	page, err := auth.client.Events().List(ctx, iam.EventQuery{After: cursor, Limit: 100})
 	if err != nil {
-		return fmt.Errorf("account deletion event reader (expired cursors require a state resync): %w", err)
+		return fmt.Errorf("account event reader (expired cursors require a state resync): %w", err)
 	}
 	for _, event := range page.Events {
-		if err = w.auth.onEvent(ctx, event); err != nil {
+		if err = auth.onEvent(ctx, event); err != nil {
 			return err
 		}
 	}
@@ -53,6 +57,13 @@ func (w *accountEventWorker) Work(ctx context.Context, _ *river.Job[accountEvent
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *server) syncAccountEventsOnce(ctx context.Context) error {
+	if s.pool == nil || s.auth == nil {
+		return nil
+	}
+	return syncAccountEventsOnce(ctx, s.pool, s.riverSchema, s.auth)
 }
 
 func accountEvents(auth *appAuth, pool *pgxpool.Pool, cfg Config) riverkit.Contribution {
