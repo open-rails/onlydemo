@@ -257,10 +257,10 @@ github.com/open-rails/migratekit v1.13.0 h1:9IYOZpvbszlWewiXTdD4MjuJ5beDwjdecw72
 github.com/open-rails/migratekit v1.13.0/go.mod h1:ONDMUycRcwAB+eKlPvho6mnNAZf9gf9+yqwCKDRuO9g=
 github.com/open-rails/openrails v0.295.0 h1:Gt2v6tEbKGte96azeL+M9/mU77vIOzBfbLiZBZTHxYY=
 github.com/open-rails/openrails v0.295.0/go.mod h1:58FeEq2yY59XBOmAq+n0Alp7kzF7k9M2jCNwjejitfY=
-github.com/open-rails/user-intelligence v0.8.0 h1:ZlHSRJvPbmdIU0Q92xw5QE3GH0zwVQzB3B63ri1+BLk=
-github.com/open-rails/user-intelligence v0.8.0/go.mod h1:xmb3w7Npr+L+qiScg/dYvAnIsVYzkPeBfgQ/BfhuD5U=
-github.com/open-rails/user-intelligence/adapters/authkit v0.1.0 h1:OGwt3tRvFcOQ7l41GXx3EZ6gvFibuZsatR8mOW16clk=
-github.com/open-rails/user-intelligence/adapters/authkit v0.1.0/go.mod h1:+DZcEaRPv5yxXlfbmD9/x1AAI1gXkjIBxyPbg7Ul8rQ=
+github.com/open-rails/user-intelligence v0.11.0 h1:pv39L5IhNPsg8x0hOZyEA067Zzo53CiSjRq0aNv1fIY=
+github.com/open-rails/user-intelligence v0.11.0/go.mod h1:xmb3w7Npr+L+qiScg/dYvAnIsVYzkPeBfgQ/BfhuD5U=
+github.com/open-rails/user-intelligence/adapters/authkit v0.4.0 h1:Rqxzu/NhIgOV7+vhUCIQAyxRbsBXTG+xhpvMRd5msjI=
+github.com/open-rails/user-intelligence/adapters/authkit v0.4.0/go.mod h1:kOTTWXmtXF/YpMZ/WZ4z//CVsMFy29Vy+j/i8IaMW9c=
 github.com/oschwald/geoip2-golang v1.13.0 h1:Q44/Ldc703pasJeP5V9+aFSZFmBN7DKHbNsSFzQATJI=
 github.com/oschwald/geoip2-golang v1.13.0/go.mod h1:P9zG+54KPEFOliZ29i7SeYZ/GM6tfEL+rgSn03hYuUo=
 github.com/oschwald/maxminddb-golang v1.13.0 h1:R8xBorY71s84yO06NgTmQvqvTvlS/bnYZrrWX1MElnU=

@@ -1232,6 +1232,29 @@
   .pay-toast svg {
     color: var(--success);
   }
+  .discovery-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0 16px;
+  }
+  .discovery-rec-rail {
+    margin: 0 0 20px;
+  }
+  .discovery-rec-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 12px;
+  }
+  .discovery-rec-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
 }
 
 /* Unlayered: the SDK's scoped .ckui styles would otherwise win. */

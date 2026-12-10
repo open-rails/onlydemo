@@ -8,6 +8,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { Tick02Icon } from "@hugeicons/core-free-icons";
 import { request, sessionKey } from "../api";
 import { AccountBillingScope } from "../billing";
+import { tracker } from "../intelligence";
 import { accessChanged } from "../purchases";
 import { observePurchase, purchaseKey } from "../purchase-key";
 import { Button } from "./ui/button";
@@ -90,6 +91,12 @@ function PayModal({ target, onClose, onPaid }: { target: PayTarget; onClose: () 
     queryFn: async () => {
       if (!price) throw new Error("This price is not on sale right now.");
       const idempotencyKey = purchaseKey(viewer!, price);
+      void tracker.trackCheckoutStarted({
+        productKey: target.key,
+        priceId: price,
+        surface: "paywall",
+        path: window.location.pathname,
+      });
       const value = await request<CheckoutSession>("/billing/v1/me/checkout-sessions", {
         method: "POST",
         headers: { "Idempotency-Key": idempotencyKey },

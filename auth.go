@@ -24,6 +24,7 @@ import (
 	ckauthkit "github.com/open-rails/contentkit/adapters/authkit"
 	"github.com/open-rails/openrails/billing"
 	uiauthkit "github.com/open-rails/user-intelligence/adapters/authkit"
+	uiclient "github.com/open-rails/user-intelligence/client"
 )
 
 var (
@@ -77,11 +78,14 @@ func staffGrants(ps ...access.Permission) []iam.Grant {
 }
 
 type appAuth struct {
-	client     *authkit.Client
-	keyWatch   *keys.FileSource
-	billing    *billingService
-	content    *contentkit.Engine
-	crm        *uiauthkit.CRM
+	client      *authkit.Client
+	keyWatch    *keys.FileSource
+	billing     *billingService
+	content     *contentkit.Engine
+	crm         *uiauthkit.CRM
+	ui          *uiclient.Client
+	uiRemote    bool
+	profileSync func(context.Context, iam.Event) error
 }
 
 func (a *appAuth) Close() {
@@ -233,10 +237,19 @@ func authKeySource(path string) (keys.Source, *keys.FileSource, error) {
 }
 
 // Billing reads current contacts through AuthKit's directory. Account deletion
-// stops renewals through the host event reader, whose cursor advances only on success.
+// stops renewals and AuthKit account events sync non-PII profile traits into
+// User Intelligence through the host event reader, whose cursor advances only
+// on success.
 func (a *appAuth) onEvent(ctx context.Context, event iam.Event) error {
 	if event.Type == iam.EventUserDeleted {
-		return a.cancelDeletedAccountBilling(ctx, event.UserID)
+		if err := a.cancelDeletedAccountBilling(ctx, event.UserID); err != nil {
+			return err
+		}
+	}
+	if a.profileSync != nil {
+		if err := a.profileSync(ctx, event); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -277,10 +290,16 @@ func (a *appAuth) purgeDeletedAccount(ctx context.Context, deletion iam.UserDele
 	if err := a.content.AnonymizeAccount(ctx, deletion.UserID); err != nil {
 		return err
 	}
-	if a.crm == nil {
-		return errors.New("notification lifecycle has not been composed")
+	if a.ui == nil {
+		return errors.New("intelligence lifecycle has not been composed")
 	}
-	return a.crm.EraseUser(ctx, deletion.UserID)
+	if err := a.ui.EraseUser(ctx, deletion.UserID); err != nil {
+		return err
+	}
+	if a.uiRemote && a.crm != nil {
+		return a.crm.EraseUser(ctx, deletion.UserID)
+	}
+	return nil
 }
 
 // grantAdmin is only called by the explicit, one-off admin:grant command.

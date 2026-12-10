@@ -1,5 +1,5 @@
 import { toast } from "sonner";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Comments, ContentEditor, ChannelAvatar, RepostButton, MediaGallery, Paywall } from "@openrails/contentkit-ui";
@@ -14,6 +14,7 @@ import { NotFoundPage } from "../App";
 import { ErrorState, FormError, Loading } from "../components/states";
 import { useCheckout } from "../components/pay";
 import { contentkit } from "../media";
+import { tracker, type DiscoveryLocationState } from "../intelligence";
 import { request } from "../api";
 import { useChannelRoles } from "../roles";
 import { ProductSettings } from "../components/product-settings";
@@ -52,6 +53,24 @@ export function PostPage() {
     title: content?.title || undefined,
     location: location.pathname + location.search + location.hash,
   });
+  const trackedViewRef = useRef<string | null>(null);
+  const discovery = (location.state as DiscoveryLocationState | null)?.discovery;
+  useEffect(() => {
+    if (!content?.id) return;
+    const key = `${content.id}:${discovery?.request_id ?? ""}:${discovery?.position ?? ""}`;
+    if (trackedViewRef.current === key) return;
+    trackedViewRef.current = key;
+    void tracker
+      .track({
+        event: "content_viewed",
+        subject: { system: "contentkit", type: "post", id: content.id },
+        surface: discovery?.surface ?? "post",
+        request_id: discovery?.request_id,
+        position: discovery?.position,
+        path: location.pathname,
+      })
+      .catch(() => {});
+  }, [content?.id, discovery?.position, discovery?.request_id, discovery?.surface, location.pathname]);
   useEffect(() => {
     if (!content?.title) return;
     document.title = `${content.title} · OnlyDemo`;

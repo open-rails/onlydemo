@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/open-rails/contentkit"
 	riverkit "github.com/open-rails/helpers/river"
-	uiauthkit "github.com/open-rails/user-intelligence/adapters/authkit"
+	userintelligence "github.com/open-rails/user-intelligence"
 )
 
 // initializeDatabase applies the host fleet, ContentKit's storage/avatar
@@ -26,8 +26,11 @@ func initializeDatabase(ctx context.Context, cfg Config, pool *pgxpool.Pool) err
 	} else if err := contentkit.MigratePostgres(ctx, pool, ckCfg); err != nil {
 		return fmt.Errorf("contentkit migrations: %w", err)
 	}
-	if err := uiauthkit.Migrate(ctx, pool, crmSchema(cfg)); err != nil {
-		return fmt.Errorf("user-intelligence CRM migrations: %w", err)
+	// Enable pg_trgm when permitted so User Intelligence's catalog 0003 migration
+	// creates the typo-safe trigram index alongside PGroonga.
+	_, _ = pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm")
+	if err := userintelligence.Migrate(ctx, pool, crmSchema(cfg)); err != nil {
+		return fmt.Errorf("user-intelligence migrations: %w", err)
 	}
 	jobs := pgx.Identifier{riverSchema(cfg), "river_job"}.Sanitize()
 	var running bool
@@ -44,6 +47,6 @@ func initializeDatabase(ctx context.Context, cfg Config, pool *pgxpool.Pool) err
 	if _, err := pool.Exec(ctx, "CREATE TABLE IF NOT EXISTS "+table+" (name text PRIMARY KEY, cursor text NOT NULL DEFAULT '')"); err != nil {
 		return err
 	}
-	_, err := pool.Exec(ctx, "INSERT INTO "+table+" (name) VALUES ('account-deletion') ON CONFLICT DO NOTHING")
+	_, err := pool.Exec(ctx, "INSERT INTO "+table+" (name) VALUES ('account-deletion'), ('contentkit-catalog') ON CONFLICT DO NOTHING")
 	return err
 }

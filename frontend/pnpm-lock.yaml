@@ -27,8 +27,8 @@ importers:
         specifier: 0.159.0
         version: 0.159.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@openrails/user-intelligence-ui':
-        specifier: 0.8.0
-        version: 0.8.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: 0.11.0
+        version: 0.11.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@tanstack/react-query':
         specifier: ^5.100.11
         version: 5.103.2(react@19.3.0)
@@ -500,8 +500,8 @@ packages:
       react-dom:
         optional: true
 
-  '@openrails/user-intelligence-ui@0.8.0':
-    resolution: {integrity: sha512-iCnUVRgruz/OPm7TMr99C4G9VoEpViP9OVZRwSMFICTQTvh9agV2ZMxA8QnQrLnJlZAMZaipbqgs1OVLCPM/Xg==}
+  '@openrails/user-intelligence-ui@0.11.0':
+    resolution: {integrity: sha512-ZU1tHJk5U539XtdVL+53nptiRGv93OMaXJDLqVlqCV8ZqLlKPgP70bQq2KL4wogscAkTnGD6gwLqT0RG7DxWXw==}
     engines: {node: '>=22.12.0'}
     peerDependencies:
       react: '>=19 <20'
@@ -3265,7 +3265,7 @@ snapshots:
       - '@types/react'
       - date-fns
 
-  '@openrails/user-intelligence-ui@0.8.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@openrails/user-intelligence-ui@0.11.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       '@base-ui/react': 1.8.0(@date-fns/tz@1.5.0)(@types/react@19.3.0)(date-fns@4.4.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
     optionalDependencies:
