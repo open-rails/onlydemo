@@ -20,8 +20,8 @@ require (
 	github.com/open-rails/contentkit/adapters/openrails v0.19.0
 	github.com/open-rails/helpers v1.30.0
 	github.com/open-rails/openrails v0.295.0
-	github.com/open-rails/user-intelligence v0.12.0
-	github.com/open-rails/user-intelligence/adapters/authkit v0.5.0
+	github.com/open-rails/user-intelligence v0.16.1
+	github.com/open-rails/user-intelligence/adapters/authkit v0.7.1
 	github.com/riverqueue/river v0.49.0
 	github.com/riverqueue/river/riverdriver/riverpgxv5 v0.49.0
 	github.com/riverqueue/river/rivertype v0.49.0
